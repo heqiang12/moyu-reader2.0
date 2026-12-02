@@ -26,6 +26,7 @@ export type Book = {
   wordCount?: string
   canUpdate?: boolean
   order?: number
+  durChapterTime?: number
   useReplaceRule?: boolean
   sources?: SearchBook[]
 }
@@ -37,6 +38,7 @@ export type BookChapter = {
   bookUrl: string
   isVolume?: boolean
   baseUrl?: string
+  variables?: Record<string, string>
   start?: number
   end?: number
 }
@@ -61,12 +63,26 @@ export type SearchBatch = {
   books: SearchBook[]
 }
 
+export type SearchProgress = {
+  requestId: string
+  completedSources: number
+  totalSources: number
+}
+
+export type SearchEnd = {
+  requestId: string
+  totalSources: number
+  failedSources: number
+  error?: string
+}
+
 export type ExploreKind = {
   title: string
   url: string
 }
 
 export type BookSource = {
+  [key: string]: unknown
   bookSourceName: string
   bookSourceUrl: string
   bookSourceGroup?: string | null
@@ -79,6 +95,7 @@ export type BookSource = {
   weight?: number
   lastUpdateTime?: number
   bookSourceComment?: string
+  variable?: string | null
 }
 
 export type BookGroup = {
@@ -101,4 +118,83 @@ export type Segment = {
   start: number
   end: number
   text: string
+}
+
+export type SourceHealthResult = {
+  requestId?: string
+  bookSourceUrl: string
+  isAlive: boolean
+  latencyMs?: number
+  statusCode?: number
+  error?: string
+}
+
+export type WarehouseCollectionItem = {
+  id: string
+  title: string
+  jsonUrl: string
+  timeLabel: string
+}
+
+export type WarehouseSyncOptions = {
+  requestId?: string
+  mode: "single" | "collection" | "customUrl"
+  sourceUrl?: string
+  keyword?: string
+  targetCount?: number
+  maxScan?: number
+  timeoutSecs?: number
+  verifyToc?: boolean
+  useBlacklist?: boolean
+}
+
+export type WarehouseLogItem = {
+  name: string
+  url: string
+  status: "saved" | "skipped" | "failed"
+  detail: string
+}
+
+export type WarehouseSyncProgress = {
+  requestId: string
+  stage: "fetching_list" | "probing" | "done" | "cancelled"
+  scanned: number
+  maxScan: number
+  saved: number
+  targetCount: number
+  skipped: number
+  failed: number
+  elapsedMs: number
+  latestItem?: WarehouseLogItem
+  error?: string
+}
+
+export type BookUpdateResult = {
+  requestId?: string
+  bookUrl: string
+  name: string
+  hasUpdate: boolean
+  oldTotal: number
+  newTotal: number
+  latestChapterTitle?: string
+  error?: string
+}
+
+export type ShortcutConfig = {
+  boss: string
+  bossAlt: string
+  nextLine: string
+  prevLine: string
+  opacityUp: string
+  opacityDown: string
+}
+
+export type ShortcutFailure = {
+  action: string
+  message: string
+}
+
+export type ShortcutSaveResult = {
+  config: ShortcutConfig
+  failures: ShortcutFailure[]
 }

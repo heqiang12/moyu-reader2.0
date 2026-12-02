@@ -1,0 +1,17 @@
+{
+  "rhino": {
+    "file": "rhino-1.9.2.jar",
+    "url": "https://repo.maven.apache.org/maven2/org/mozilla/rhino/1.9.2/rhino-1.9.2.jar",
+    "sha256": "0D28C18BB7D60C736556700AC2D51E2E1BF11B173FE5A16F9893092ABC7E3D90"
+  },
+  "rhinoSource": {
+    "file": "rhino-1.9.2-sources.jar",
+    "url": "https://repo.maven.apache.org/maven2/org/mozilla/rhino/1.9.2/rhino-1.9.2-sources.jar",
+    "sha256": "8B4A49D19FCB5542631C0D961385D6F2DD2FCD7A31B57E9FF8A217D7DACC9DAE"
+  },
+  "java": {
+    "file": "OpenJDK17U-jdk_x64_windows_hotspot_17.0.21.1_2.zip",
+    "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_windows_hotspot_17.0.21.1_2.zip",
+    "sha256": "EAFBA0944F777ABDC74D5AAD16049C9B5A1275B6CE99E2939BA9F7F3E6F08C87"
+  }
+}

@@ -20,20 +20,33 @@ pub fn ensure_stealth_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()
     if app.get_webview_window(STEALTH_LABEL).is_some() {
         return Ok(());
     }
-    WebviewWindowBuilder::new(
+    let mut builder = WebviewWindowBuilder::new(
         app,
         STEALTH_LABEL,
         WebviewUrl::App("index.html#/stealth".into()),
     )
     .title("摸鱼阅读 - 隐蔽模式")
-    .inner_size(480.0, 96.0)
+    .inner_size(800.0, 32.0)
+    .min_inner_size(200.0, 28.0)
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
     .transparent(true)
-    .resizable(false)
-    .visible(false)
-    .build()?;
+    .shadow(false)
+    .resizable(true)
+    .visible(false);
+
+    // 复用主窗口的 WebView2 目录与启动参数，避免共享目录多窗口因环境参数不一致触发 0x8007139F。
+    if let Some(main_cfg) = app.config().app.windows.first() {
+        if let Some(dir) = &main_cfg.data_directory {
+            builder = builder.data_directory(dir.clone());
+        }
+        if let Some(args) = &main_cfg.additional_browser_args {
+            builder = builder.additional_browser_args(args);
+        }
+    }
+
+    builder.build()?;
     Ok(())
 }
 
@@ -45,8 +58,16 @@ fn show_main<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// 显示 stealth（交互模式：可点击、可拖动）
+fn hide_main<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+}
+
+/// 显示 stealth（交互模式：可点击、可拖动，并与主窗口严格互斥）
 pub fn show_stealth<R: Runtime>(app: &AppHandle<R>) {
+    // 互斥：隐藏主窗口
+    hide_main(app);
     let Some(win) = app.get_webview_window(STEALTH_LABEL) else {
         return;
     };
@@ -57,10 +78,19 @@ pub fn show_stealth<R: Runtime>(app: &AppHandle<R>) {
     let _ = app.emit_to(STEALTH_LABEL, "stealth:show", ());
 }
 
-pub fn hide_stealth<R: Runtime>(app: &AppHandle<R>) {
+/// 只隐藏隐蔽窗口，不恢复主窗口；老板键隐藏时主页面保持不出现
+pub fn hide_stealth_only<R: Runtime>(app: &AppHandle<R>) {
     if let Some(win) = app.get_webview_window(STEALTH_LABEL) {
+        let _ = win.set_ignore_cursor_events(false);
         let _ = win.hide();
     }
+    PASSTHROUGH.store(false, Ordering::SeqCst);
+}
+
+pub fn hide_stealth<R: Runtime>(app: &AppHandle<R>) {
+    hide_stealth_only(app);
+    // 互斥：退出隐蔽模式时恢复主窗口（Esc/托盘/界面按钮）
+    show_main(app);
 }
 
 /// 切换穿透模式，返回切换后的状态
@@ -74,7 +104,7 @@ pub fn toggle_passthrough<R: Runtime>(app: &AppHandle<R>) -> bool {
     next
 }
 
-/// boss 键三态循环：隐藏 → 显示(交互) → 穿透 → 隐藏
+/// boss 键：只切换隐蔽窗口显示/隐藏，隐藏时不恢复主窗口（主窗由托盘恢复）
 pub fn cycle_stealth<R: Runtime>(app: &AppHandle<R>) {
     if let Err(e) = ensure_stealth_window(app) {
         eprintln!("创建隐蔽窗口失败: {}", e);
@@ -83,22 +113,17 @@ pub fn cycle_stealth<R: Runtime>(app: &AppHandle<R>) {
     let Some(win) = app.get_webview_window(STEALTH_LABEL) else {
         return;
     };
-    let visible = win.is_visible().unwrap_or(false);
-    if !visible {
-        show_stealth(app);
-    } else if !PASSTHROUGH.load(Ordering::SeqCst) {
-        // 交互 → 穿透（纯显示，鼠标穿过）
-        let _ = win.set_ignore_cursor_events(true);
-        PASSTHROUGH.store(true, Ordering::SeqCst);
+    if win.is_visible().unwrap_or(false) {
+        hide_stealth_only(app);
     } else {
-        hide_stealth(app);
+        show_stealth(app);
     }
 }
 
-/// stealth 翻行：Rust 发事件给 stealth 窗口，前端处理
+/// stealth 翻行：仅隐蔽窗口可见且处于前台时生效，避免在其他应用中误触
 pub fn nav_stealth<R: Runtime>(app: &AppHandle<R>, direction: &str) {
     if let Some(win) = app.get_webview_window(STEALTH_LABEL) {
-        if win.is_visible().unwrap_or(false) {
+        if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
             let _ = app.emit_to(STEALTH_LABEL, "stealth:nav", direction);
         }
     }
@@ -115,7 +140,9 @@ pub fn stealth_state_json<R: Runtime>(app: &AppHandle<R>) -> serde_json::Value {
 
 pub fn set_bounds<R: Runtime>(app: &AppHandle<R>, width: f64, height: f64) -> tauri::Result<()> {
     if let Some(win) = app.get_webview_window(STEALTH_LABEL) {
-        win.set_size(tauri::LogicalSize::new(width, height))?;
+        let w = width.max(200.0);
+        let h = height.max(28.0);
+        win.set_size(tauri::LogicalSize::new(w, h))?;
     }
     Ok(())
 }
@@ -132,13 +159,17 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     }
     let tray = builder
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => show_main(app),
+            "show" => {
+                hide_stealth(app);
+                show_main(app);
+            }
             "quit" => app.exit(0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                show_main(tray.app_handle());
+                // hide_stealth 已负责恢复主窗口
+                hide_stealth(tray.app_handle());
             }
         })
         .build(app)?;
@@ -147,54 +178,10 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 全局快捷键注册（Rust 侧注册，不依赖前端）
-pub fn register_shortcuts<R: Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn std::error::Error>> {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-
-    // boss 键：隐蔽窗口三态循环
-    app.global_shortcut()
-        .on_shortcut("Control+Alt+M", |app, _sc, event| {
-            if event.state() == ShortcutState::Pressed {
-                // Windows WebView2 不能在同步事件处理器中建窗。
-                let app = app.clone();
-                tauri::async_runtime::spawn_blocking(move || cycle_stealth(&app));
-            }
-        })?;
-    // 下一行
-    app.global_shortcut()
-        .on_shortcut("Control+Alt+Right", |app, _sc, event| {
-            if event.state() == ShortcutState::Pressed {
-                nav_stealth(app, "next");
-            }
-        })?;
-    // 上一行
-    app.global_shortcut()
-        .on_shortcut("Control+Alt+Left", |app, _sc, event| {
-            if event.state() == ShortcutState::Pressed {
-                nav_stealth(app, "prev");
-            }
-        })?;
-    // 透明度调高（背景更透）
-    app.global_shortcut()
-        .on_shortcut("Control+Alt+Up", |app, _sc, event| {
-            if event.state() == ShortcutState::Pressed {
-                opacity_stealth(app, 1);
-            }
-        })?;
-    // 透明度调低（背景更实）
-    app.global_shortcut()
-        .on_shortcut("Control+Alt+Down", |app, _sc, event| {
-            if event.state() == ShortcutState::Pressed {
-                opacity_stealth(app, -1);
-            }
-        })?;
-    Ok(())
-}
-
-/// stealth 透明度调节：发事件给前端（前端用 CSS 背景 alpha 实现，Windows 上窗口 set_opacity 不稳定）
-fn opacity_stealth<R: Runtime>(app: &AppHandle<R>, delta: i32) {
+/// stealth 透明度调节：仅隐蔽窗口可见且处于前台时生效
+pub fn opacity_stealth<R: Runtime>(app: &AppHandle<R>, delta: i32) {
     if let Some(win) = app.get_webview_window(STEALTH_LABEL) {
-        if win.is_visible().unwrap_or(false) {
+        if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
             let _ = app.emit_to(STEALTH_LABEL, "stealth:opacity", delta);
         }
     }

@@ -48,3 +48,22 @@ EBWebView/
 *.pem
 *.p12
 *.pfx
+
+# Local implementation progress
+.slim/deepwork/
+
+# Local source migration backups
+.backups/
+
+# Generated Legado core/runtime artifacts
+/src-tauri/legado/input/
+/src-tauri/legado/build/
+/src-tauri/legado/runtime/
+
+# Local reference copy of the upstream reader backend
+/reader-backend/
+
+# Local Legado runtime workspace and tool scratch files
+/storage/
+/.backend-port
+/.ignore

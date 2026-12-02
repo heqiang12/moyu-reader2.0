@@ -2,11 +2,23 @@ import type { Book } from "../api/types";
 
 type Props = {
   book: Book;
+  hasUpdate?: boolean;
+  updateCount?: number;
+  groupName?: string;
   onClick: () => void;
   onDelete: () => void;
+  onEditGroup?: () => void;
 };
 
-export default function BookCard({ book, onClick, onDelete }: Props) {
+export default function BookCard({
+  book,
+  hasUpdate,
+  updateCount,
+  groupName,
+  onClick,
+  onDelete,
+  onEditGroup,
+}: Props) {
   const cover = book.coverUrl || book.customCoverUrl;
   const firstChar = (book.name || "?").slice(0, 1);
   const progressText =
@@ -16,6 +28,11 @@ export default function BookCard({ book, onClick, onDelete }: Props) {
 
   return (
     <div className="book-card" onClick={onClick}>
+      {hasUpdate && (
+        <div className="book-update-badge" title="有新章节更新！">
+          {updateCount && updateCount > 0 ? `+${updateCount}` : "更新"}
+        </div>
+      )}
       <button
         className="book-delete-btn"
         onClick={(e) => {
@@ -40,7 +57,37 @@ export default function BookCard({ book, onClick, onDelete }: Props) {
         <div className="book-author" title={book.author}>
           {book.author}
         </div>
-        <div className="book-progress">{progressText}</div>
+        <div className="book-card-footer">
+          <span className="book-progress">{progressText}</span>
+          <div className="book-card-tags">
+            {book.origin === "local" && <span className="card-tag local">本地</span>}
+            {groupName && (
+              <span
+                className="card-tag group"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEditGroup?.();
+                }}
+                title="点击切换分组"
+              >
+                {groupName}
+              </span>
+            )}
+            {onEditGroup && (
+              <button
+                type="button"
+                className="card-group-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEditGroup();
+                }}
+                title="设置所属分组"
+              >
+                🏷️
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );

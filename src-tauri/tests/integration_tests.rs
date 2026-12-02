@@ -33,6 +33,7 @@ fn test_full_pipeline_mock() {
             cover_url: Some("img@src".to_string()),
             last_chapter: Some(".latest@text".to_string()),
             word_count: None,
+            ..Default::default()
         }),
         rule_book_info: None,
         rule_toc: Some(RuleToc {
@@ -40,12 +41,14 @@ fn test_full_pipeline_mock() {
             chapter_name: Some("text".to_string()),
             chapter_url: Some("href".to_string()),
             next_toc_url: None,
+            ..Default::default()
         }),
         rule_content: Some(RuleContent {
             content: Some("#content".to_string()),
             next_content_url: None,
             replace_regex: Some("##笔趣阁.*最新章节##".to_string()),
             title: Some("h1@text".to_string()),
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -115,6 +118,7 @@ fn test_full_pipeline_mock() {
             book_url: book.book_url.clone(),
             is_volume: Some(false),
             base_url: Some(book.book_url.clone()),
+            variables: Default::default(),
         },
         BookChapter {
             url: chapters_urls[1].clone(),
@@ -123,10 +127,11 @@ fn test_full_pipeline_mock() {
             book_url: book.book_url.clone(),
             is_volume: Some(false),
             base_url: Some(book.book_url.clone()),
+            variables: Default::default(),
         },
     ];
 
-    db.save_chapter_list(&book.book_url, &chapters).expect("保存章节目录失败");
+    db.save_chapter_list(&book.book_url, &book.origin, &chapters).expect("保存章节目录失败");
 
     let cached_chapters = db.get_cached_chapter_list(&book.book_url).expect("获取章节失败").unwrap();
     assert_eq!(cached_chapters.len(), 2);
@@ -179,6 +184,7 @@ async fn test_fetch_1335_json() {
     }
 }
 
+
 #[test]
 fn test_real_world_sources_parsing() {
     let source_file = r"D:\mywork\moyu-yuedu\storage\data\default\bookSource.json";
@@ -208,3 +214,5 @@ fn test_real_world_sources_parsing() {
         }
     }
 }
+
+

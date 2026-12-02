@@ -27,7 +27,7 @@ export default function App() {
           zIndex: 99999,
           boxShadow: "0 2px 8px rgba(0,0,0,0.15)"
         }}>
-          ⚠️ 提示：您当前是在外部 Web 浏览器中直接打开了网页。摸鱼阅读 2.0 采用原生 Rust 内核（无需笨重 Java 和本地 HTTP 端口），请在启动的【桌面客户端窗口】中操作测试。
+          ⚠️ 提示：您当前是在外部 Web 浏览器中直接打开了网页。摸鱼阅读 2.0 桌面端默认随包集成原生 Tauri Rust 内核与隔离 Legado 运行时，请在已启动的【桌面客户端窗口】中操作测试。
         </div>
       )}
       <Routes>
