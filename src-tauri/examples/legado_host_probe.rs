@@ -138,6 +138,15 @@ async fn persistence(
         db.save_book_source(&source).map_err(|e| e.to_string())?;
         assert!(core.get_source_explore_kinds(&source.book_source_url).await.is_err(), "分类title/url对象不能被转为假URL");
     }
+    source.extra.insert("jsLib".into(), json!("function categories() { return JSON.parse(java.ajax('/slow-kinds')); }"));
+    source.explore_url = Some("@js:var kinds = categories(); for (var i = 0; i < 10000; i++) {} JSON.stringify(kinds);".into());
+    db.save_book_source(&source).map_err(|e| e.to_string())?;
+    let kinds = core.get_source_explore_kinds(&source.book_source_url).await?;
+    assert_eq!(kinds.len(), 1);
+    assert_eq!(kinds[0].title, "科幻");
+    assert_eq!(kinds[0].url, "/explore");
+
+    source.extra.remove("jsLib");
     source.explore_url = Some("科幻::/explore".into());
     source.extra.insert("concurrentRate".into(), json!("1"));
     db.save_book_source(&source).map_err(|e| e.to_string())?;
@@ -360,6 +369,10 @@ async fn main() -> Result<(), String> {
                 "/cross" => (302, "Location: https://other.test/private\r\n", ""),
                 "/loop" => (302, "Location: /loop\r\n", ""),
                 "/error" => (503, "", "不是正文"),
+                "/slow-kinds" => {
+                    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+                    (200, "", r#"[{"title":"科幻","url":"/explore"}]"#)
+                }
                 "/get" => (200, "Set-Cookie: token=abc==; Path=/\r\nX-Result: fixture\r\n", "返回中文"),
                 "/post" => {
                     assert!(text.starts_with("POST /post "));

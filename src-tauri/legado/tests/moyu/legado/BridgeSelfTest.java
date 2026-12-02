@@ -72,12 +72,25 @@ public final class BridgeSelfTest {
         equal("secret", extract("fixture", "@js:java.put('k','id:secret'); java.get('k').match(/id:(\\w+)/)[1];"), "native JS string on Java return");
         equal("詭秘之主", extract("fixture", "@js:java.s2t('诡秘之主');"), "s2t");
         equal("first|none", extract("<ul><li>first</li></ul>", "@js:var list=java.getStringList('li@text'); var empty=java.getStringList('p@text'); String(list[0])+'|'+(empty[0]||'none');"), "Java List JS indexing");
+        Bridge.Request javaList = Bridge.JSON.fromJson("""
+            {"input":"fixture","listRule":"@js:var out = new Packages.java.util.ArrayList(); out.add(JSON.stringify({name:'星空'})); out;",
+             "fields":[{"rule":"$.name"}]}
+            """, Bridge.Request.class);
+        equal("[[\"星空\"]]", Bridge.JSON.toJson(Bridge.batch(javaList)), "ArrayList rule result");
+        denied("new Packages.java.util.ArrayList(1);");
         equal("ok", extract("fixture", "@js:java.toast('msg'); java.longToast('msg2'); java.log('msg3'); java.logType('msg4'); 'ok';"), "toast and log host helpers");
         BookSource kindSrc = new BookSource();
         kindSrc.setBookSourceUrl("https://source.test");
         kindSrc.setExploreUrl("@js:JSON.stringify([{title:'',url:'/skip'},{title:'玄幻',url:source.key + '/xh'}])");
         Object kindItems = WebBridge.execute("kinds", kindSrc, null, null, null, null, null, null).get("result");
         equal("[{\"title\":\"玄幻\",\"url\":\"https://source.test/xh\"}]", Bridge.JSON.toJson(kindItems), "kinds blank title and source.key");
+        BookSource librarySrc = Bridge.JSON.fromJson("""
+            {"bookSourceUrl":"https://source.test","jsLib":"function category(s) { return s.key + '/xh'; }",
+             "exploreUrl":"@js:JSON.stringify([{title:'玄幻',url:category(source)}])"}
+            """, BookSource.class);
+        Object libraryKinds = WebBridge.execute("kinds", librarySrc, null, null, null, null, null, null).get("result");
+        equal("[{\"title\":\"玄幻\",\"url\":\"https://source.test/xh\"}]", Bridge.JSON.toJson(libraryKinds), "kinds with jsLib");
+        equal("undefined", extract("fixture", "@js:typeof category;"), "jsLib does not leak between sources");
         equal("abc", extract("fixture", "@js:java.base64Decode('YWJj');"), "native Base64");
         equal("abc", extract("fixture", "@js:org.jsoup.Jsoup.parse('<p>abc</p>').text();"), "native DOM");
         equal("t", extract("fixture", "@js:var els=new org.jsoup.select.Elements(); var a=new org.jsoup.nodes.Element('a'); a.attr('href','u'); a.text('t'); els.add(a); String(els.get(0).text());"), "jsoup Elements/Element construction");

@@ -63,10 +63,14 @@ if ($PrepareRuntime) {
     $runtimeJava = Join-Path $runtime 'java'
     if (Test-Path -LiteralPath $runtimeJava) {
         $existing = (& (Join-Path $runtimeJava 'bin/java.exe') --version) -join "`n"
-        if ($LASTEXITCODE -ne 0 -or $existing -notmatch 'Temurin-17\.0\.21\.1\+2') { Remove-Item -LiteralPath $runtimeJava -Recurse -Force }
+        $validVersion = $LASTEXITCODE -eq 0 -and $existing -match 'Temurin-17\.0\.21\.1\+2'
+        $modules = & (Join-Path $runtimeJava 'bin/java.exe') --list-modules
+        if (-not $validVersion -or $LASTEXITCODE -ne 0 -or -not ($modules -match '^java\.management@')) {
+            Remove-Item -LiteralPath $runtimeJava -Recurse -Force
+        }
     }
     if (-not (Test-Path -LiteralPath $runtimeJava)) {
-        & (Join-Path $JavaHome 'bin/jlink.exe') --add-modules java.base,java.desktop,java.logging,java.naming,java.sql,java.scripting,java.xml,jdk.charsets,jdk.crypto.ec,jdk.unsupported --strip-debug --no-header-files --no-man-pages --compress=2 --output $runtimeJava
+        & (Join-Path $JavaHome 'bin/jlink.exe') --add-modules java.base,java.desktop,java.logging,java.management,java.naming,java.sql,java.scripting,java.xml,jdk.charsets,jdk.crypto.ec,jdk.unsupported --strip-debug --no-header-files --no-man-pages --compress=2 --output $runtimeJava
         if ($LASTEXITCODE -ne 0) { throw 'Jlink runtime preparation failed' }
     }
     Copy-Item -LiteralPath (Join-Path $JavaHome 'release') -Destination (Join-Path $runtimeJava 'input-jdk-release') -Force

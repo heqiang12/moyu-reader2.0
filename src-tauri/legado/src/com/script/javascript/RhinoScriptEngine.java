@@ -6,6 +6,7 @@ import javax.script.ScriptContext;
 import javax.script.ScriptException;
 import javax.script.SimpleBindings;
 import javax.script.ScriptEngineFactory;
+import io.legado.app.data.entities.BookSource;
 import io.legado.app.model.analyzeRule.AnalyzeRule;
 import io.legado.app.model.analyzeRule.AnalyzeUrl;
 import io.legado.app.help.JsExtensions;
@@ -15,7 +16,10 @@ import io.legado.app.help.http.StrResponse;
 import org.mozilla.javascript.lc.type.TypeInfo;
 import java.io.IOException;
 import java.io.Reader;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -37,7 +41,7 @@ public final class RhinoScriptEngine extends AbstractScriptEngine {
     private static final Set<String> CLASSES = Set.of(
         "java.lang.String", "java.lang.Boolean", "java.lang.Byte", "java.lang.Short",
         "java.lang.Integer", "java.lang.Long", "java.lang.Float", "java.lang.Double",
-        "java.math.BigInteger", "java.util.Arrays", "java.util.Base64", "java.util.Base64$Encoder", "java.util.Base64$Decoder",
+        "java.math.BigInteger", "java.util.ArrayList", "java.util.Arrays", "java.util.Base64", "java.util.Base64$Encoder", "java.util.Base64$Decoder",
         "java.security.MessageDigest", "java.security.KeyFactory",
         "java.security.spec.PKCS8EncodedKeySpec", "java.security.spec.X509EncodedKeySpec",
         "javax.crypto.Mac", "javax.crypto.Cipher", "javax.crypto.spec.SecretKeySpec",
@@ -79,6 +83,8 @@ public final class RhinoScriptEngine extends AbstractScriptEngine {
         "digest", "reset", "generatePrivate", "generatePublic", "getEncoded", "getFormat", "getAlgorithm",
         "ENCRYPT_MODE", "DECRYPT_MODE", "PUBLIC_KEY", "PRIVATE_KEY", "SECRET_KEY"
     );
+    private static final ThreadMXBean THREADS = ManagementFactory.getThreadMXBean();
+    private static final boolean CPU_CLOCK = THREADS.isCurrentThreadCpuTimeSupported() && THREADS.isThreadCpuTimeEnabled();
     private static final ThreadLocal<Long> DEADLINE = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> WRAPPING = ThreadLocal.withInitial(() -> false);
     private static final ContextFactory FACTORY = new ContextFactory() {
@@ -95,9 +101,14 @@ public final class RhinoScriptEngine extends AbstractScriptEngine {
         }
         @Override protected void observeInstructionCount(Context cx, int count) {
             Long deadline = DEADLINE.get();
-            if (deadline == null || System.nanoTime() >= deadline) throw new ScriptLimitException();
+            if (deadline == null || scriptTime() >= deadline) throw new ScriptLimitException();
         }
     };
+
+    private static long scriptTime() {
+        // Network waits are bounded by the Rust host's request deadline.
+        return CPU_CLOCK ? THREADS.getCurrentThreadCpuTime() : System.nanoTime();
+    }
 
     private static boolean allowed(Object object, String name) {
         if (name.equals("getClass") || name.equals("class") || name.equals("classLoader")) return false;
@@ -113,6 +124,7 @@ public final class RhinoScriptEngine extends AbstractScriptEngine {
         if (object instanceof moyu.legado.HttpResponse) return Set.of("statusCode", "statusMessage", "charset", "contentType", "parse", "body", "bodyAsBytes", "bufferUp", "url", "method", "header", "headers", "hasHeader", "hasHeaderWithValue", "multiHeaders", "cookie", "cookies", "hasCookie").contains(name);
         if (object.getClass().getName().startsWith("io.legado.app.data.entities.")) return ENTITY.contains(name);
         if (object.getClass().getName().startsWith("org.jsoup.")) return DOM.contains(name);
+        if (object instanceof ArrayList<?> && name.equals("add")) return true;
         if (object instanceof List<?> || object instanceof Map<?, ?> || object instanceof java.util.Iterator<?>
                 || object instanceof java.util.Set<?> || object instanceof Map.Entry<?, ?>) return COLLECTION.contains(name);
         if (object instanceof String) return Set.of("getBytes", "length", "charAt", "substring", "replace", "replaceAll",
@@ -166,6 +178,12 @@ public final class RhinoScriptEngine extends AbstractScriptEngine {
     private static final class SafeClass extends NativeJavaClass {
         private final Class<?> type;
         SafeClass(Scriptable scope, Class<?> type) { super(scope, type); this.type = type; }
+        @Override public Scriptable construct(Context cx, Scriptable scope, Object[] args) {
+            if (type == ArrayList.class && args.length != 0) {
+                throw new SecurityException("书源脚本只能用无参构造创建ArrayList");
+            }
+            return super.construct(cx, scope, args);
+        }
         @Override public Object get(String name, Scriptable start) {
             if (type == org.jsoup.Jsoup.class) {
                 if (!Set.of("parse", "parseBodyFragment").contains(name)) return Scriptable.NOT_FOUND;
@@ -227,15 +245,19 @@ public final class RhinoScriptEngine extends AbstractScriptEngine {
     @Override public ScriptEngineFactory getFactory() { return null; }
 
     @Override public Object eval(String script, ScriptContext scriptContext) throws ScriptException {
-        if (script.getBytes(StandardCharsets.UTF_8).length > 128 * 1024) throw new ScriptException("书源脚本超过128KiB限制");
+        Bindings bindings = scriptContext.getBindings(ScriptContext.ENGINE_SCOPE);
+        String library = bindings.get("source") instanceof BookSource source ? source.getJsLib() : null;
+        long bytes = script.getBytes(StandardCharsets.UTF_8).length;
+        if (library != null) bytes += library.getBytes(StandardCharsets.UTF_8).length;
+        if (bytes > 128 * 1024) throw new ScriptException("书源脚本与脚本库合计超过128KiB限制");
         Long previous = DEADLINE.get();
-        if (previous == null) DEADLINE.set(System.nanoTime() + 2_000_000_000L);
+        if (previous == null) DEADLINE.set(scriptTime() + 2_000_000_000L);
         try {
             return FACTORY.call(cx -> {
                 Scriptable scope = new ImporterTopLevel(cx);
                 ScriptableObject.deleteProperty(scope, "JavaAdapter");
                 ScriptableObject.deleteProperty(scope, "getClass");
-                for (Map.Entry<String, Object> entry : scriptContext.getBindings(ScriptContext.ENGINE_SCOPE).entrySet()) {
+                for (Map.Entry<String, Object> entry : bindings.entrySet()) {
                     String key = entry.getKey();
                     Object value = Context.javaToJS(entry.getValue(), scope);
                     if ("java".equals(key)) {
@@ -252,6 +274,9 @@ public final class RhinoScriptEngine extends AbstractScriptEngine {
                 };
                 ScriptableObject.putProperty(scope, "print", print);
                 ScriptableObject.putProperty(scope, "println", print);
+                if (library != null && !library.isBlank()) {
+                    cx.evaluateString(scope, library, "book-source-library", 1, null);
+                }
                 Object result = cx.evaluateString(scope, script, "book-source", 1, null);
                 if (result instanceof Wrapper) result = ((Wrapper) result).unwrap();
                 return result instanceof Undefined ? null : result;
