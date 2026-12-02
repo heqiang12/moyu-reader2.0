@@ -14,6 +14,7 @@ import ConfirmModal from "../components/ConfirmModal";
 import WarehouseSyncModal from "../components/WarehouseSyncModal";
 import {
   collectSourceGroupNames,
+  matchesSourceQuery,
   splitSourceGroupNames,
   UNGROUPED_SOURCE_GROUP,
 } from "../lib/sources";
@@ -54,6 +55,7 @@ export default function SourcesPage() {
   const [isProbing, setIsProbing] = useState(false);
   const [probeProgress, setProbeProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
   const [filterTab, setFilterTab] = useState<"all" | "enabled" | "dead">("all");
+  const [sourceQuery, setSourceQuery] = useState("");
   const [groupFilter, setGroupFilter] = useState<string>("all");
   const [groupEditor, setGroupEditor] = useState<{ sources: BookSource[]; value: string } | null>(
     null
@@ -338,9 +340,9 @@ export default function SourcesPage() {
           return false;
         }
       }
-      return true;
+      return matchesSourceQuery(s, sourceQuery);
     });
-  }, [sources, filterTab, probeResults, groupFilter]);
+  }, [sources, filterTab, probeResults, groupFilter, sourceQuery]);
 
   const openGroupEditor = (targets: BookSource[]) => {
     if (targets.length === 0) return;
@@ -459,6 +461,18 @@ export default function SourcesPage() {
         </div>
 
         {sources.length > 0 && (
+          <div className="search-box source-search">
+            <input
+              type="search"
+              aria-label="搜索书源"
+              value={sourceQuery}
+              onChange={(e) => setSourceQuery(e.target.value)}
+              placeholder="搜索书源名称、分组或地址"
+            />
+          </div>
+        )}
+
+        {sources.length > 0 && (
           <div className="source-group-filter">
             <button
               type="button"
@@ -566,6 +580,8 @@ export default function SourcesPage() {
             <h3>还没有书源</h3>
             <p>导入或粘贴 JSON 书源后就可以搜书了。</p>
           </div>
+        ) : sourceQuery.trim() && filteredSources.length === 0 ? (
+          <div className="empty-state">没有匹配的书源</div>
         ) : (
           <div className="sources-list">
             {filteredSources.map((source) => {

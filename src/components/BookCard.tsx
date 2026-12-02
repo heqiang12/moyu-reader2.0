@@ -1,3 +1,4 @@
+import { useId } from "react";
 import type { Book } from "../api/types";
 
 type Props = {
@@ -19,6 +20,7 @@ export default function BookCard({
   onDelete,
   onEditGroup,
 }: Props) {
+  const actionsId = useId();
   const cover = book.coverUrl || book.customCoverUrl;
   const firstChar = (book.name || "?").slice(0, 1);
   const progressText =
@@ -34,15 +36,41 @@ export default function BookCard({
         </div>
       )}
       <button
-        className="book-delete-btn"
-        onClick={(e) => {
-          e.stopPropagation();
-          onDelete();
-        }}
-        title="删除"
+        type="button"
+        className="book-actions-btn"
+        popoverTarget={actionsId}
+        onClick={(e) => e.stopPropagation()}
+        aria-label={`《${book.name}》的更多操作`}
+        title="更多操作"
       >
-        ×
+        ⋮
       </button>
+      <div
+        id={actionsId}
+        popover="auto"
+        className="book-actions-menu"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {onEditGroup && (
+          <button
+            type="button"
+            popoverTarget={actionsId}
+            popoverTargetAction="hide"
+            onClick={onEditGroup}
+          >
+            设置分组
+          </button>
+        )}
+        <button
+          type="button"
+          className="danger"
+          popoverTarget={actionsId}
+          popoverTargetAction="hide"
+          onClick={onDelete}
+        >
+          从书架删除
+        </button>
+      </div>
       <div className="book-cover">
         {cover ? (
           <img src={cover} alt={book.name} loading="lazy" />
@@ -62,29 +90,9 @@ export default function BookCard({
           <div className="book-card-tags">
             {book.origin === "local" && <span className="card-tag local">本地</span>}
             {groupName && (
-              <span
-                className="card-tag group"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onEditGroup?.();
-                }}
-                title="点击切换分组"
-              >
+              <span className="card-tag group" title={groupName}>
                 {groupName}
               </span>
-            )}
-            {onEditGroup && (
-              <button
-                type="button"
-                className="card-group-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onEditGroup();
-                }}
-                title="设置所属分组"
-              >
-                🏷️
-              </button>
             )}
           </div>
         </div>

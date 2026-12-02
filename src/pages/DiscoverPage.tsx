@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { exploreSourceKind, getBookSources, getSourceExploreKinds, searchBookSSE } from "../api/client";
 import type { BookSource, ExploreKind, SearchBook } from "../api/types";
 import { clearSearchState, loadSearchState, saveSearchState } from "../lib/storage";
-import { groupExploreSources, hasExploreEntry } from "../lib/sources";
+import { groupExploreSources, hasExploreEntry, matchesSourceQuery } from "../lib/sources";
 
 const HOT_WORDS = ["诡秘之主", "三体", "红楼梦", "道诡异仙", "凡人修仙传"];
 
@@ -89,7 +89,9 @@ export default function DiscoverPage() {
   const [sourcesLoaded, setSourcesLoaded] = useState(false);
   const [loadingSources, setLoadingSources] = useState(false);
   const [sourcesError, setSourcesError] = useState("");
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  const [collapsedSearchGroups, setCollapsedSearchGroups] = useState<Set<string>>(() => new Set());
+  const [sourceQuery, setSourceQuery] = useState("");
   const [expandedSources, setExpandedSources] = useState<Set<string>>(
     () => new Set(savedState.current?.exploreExpanded ?? [])
   );
@@ -104,10 +106,15 @@ export default function DiscoverPage() {
   const [explorePage, setExplorePage] = useState(() => savedState.current?.explorePage ?? 1);
   const [loadingExplore, setLoadingExplore] = useState(false);
   const [exploreError, setExploreError] = useState("");
+  const exploreResultsRef = useRef<HTMLElement>(null);
   const exploreRequestRef = useRef(0);
   const kindsRequestsRef = useRef<Record<string, number>>({});
 
-  const exploreGroups = useMemo(() => groupExploreSources(sources), [sources]);
+  const exploreGroups = useMemo(
+    () => groupExploreSources(sources.filter((source) => matchesSourceQuery(source, sourceQuery))),
+    [sources, sourceQuery],
+  );
+  const searchingSources = Boolean(sourceQuery.trim());
   const selectedSource = sources.find((s) => s.bookSourceUrl === selectedSourceUrl);
   const selectedKind = kindsBySource[selectedSourceUrl]?.find((k) => k.url === selectedKindUrl);
   const hasSelection = Boolean(selectedSourceUrl && selectedKindUrl);
@@ -258,7 +265,8 @@ export default function DiscoverPage() {
   };
 
   const handleToggleGroup = (name: string) => {
-    setCollapsedGroups((prev) => {
+    const setGroups = searchingSources ? setCollapsedSearchGroups : setExpandedGroups;
+    setGroups((prev) => {
       const next = new Set(prev);
       if (next.has(name)) next.delete(name);
       else next.add(name);
@@ -282,6 +290,7 @@ export default function DiscoverPage() {
 
   const loadExploreBooks = (sourceUrl: string, kindUrl: string, page: number) => {
     const request = ++exploreRequestRef.current;
+    if (exploreResultsRef.current) exploreResultsRef.current.scrollTop = 0;
     setLoadingExplore(true);
     setExploreError("");
     exploreSourceKind(sourceUrl, kindUrl, page)
@@ -334,7 +343,7 @@ export default function DiscoverPage() {
   }, []);
 
   return (
-    <div className="page discover-page">
+    <div className={`page discover-page${activeTab === "explore" ? " discover-exploring" : ""}`}>
       <header className="topbar">
         <Link to="/shelf" className="btn secondary small">
           ← 书架
@@ -532,6 +541,21 @@ export default function DiscoverPage() {
                 <span className="explore-count">{sources.length}</span>
               </div>
 
+              {sources.length > 0 && (
+                <div className="search-box source-search">
+                  <input
+                    type="search"
+                    aria-label="搜索书源"
+                    value={sourceQuery}
+                    onChange={(e) => {
+                      setSourceQuery(e.target.value);
+                      setCollapsedSearchGroups(new Set());
+                    }}
+                    placeholder="搜索书源名称、分组或地址"
+                  />
+                </div>
+              )}
+
               {loadingSources ? (
                 <div className="explore-pane-tip">正在读取书源…</div>
               ) : sourcesError ? (
@@ -549,11 +573,15 @@ export default function DiscoverPage() {
                   </button>
                 </div>
               ) : exploreGroups.length === 0 ? (
-                <div className="explore-pane-tip">没有配置分类探索规则的书源</div>
+                <div className="explore-pane-tip">
+                  {searchingSources ? "没有匹配的书源" : "没有配置分类探索规则的书源"}
+                </div>
               ) : (
                 <div className="explore-tree">
                   {exploreGroups.map((group) => {
-                    const collapsed = collapsedGroups.has(group.name);
+                    const collapsed = searchingSources
+                      ? collapsedSearchGroups.has(group.name)
+                      : !expandedGroups.has(group.name);
                     return (
                       <div className="explore-group" key={group.name}>
                         <button
@@ -580,7 +608,7 @@ export default function DiscoverPage() {
                                   }`}
                                   onClick={() => handleToggleSource(source.bookSourceUrl)}
                                   aria-expanded={open}
-                                  title={source.bookSourceUrl}
+                                  title={`${source.bookSourceName}\n${source.bookSourceUrl}`}
                                 >
                                   <span className="tree-caret">{open ? "▾" : "▸"}</span>
                                   <span className="explore-source-name">{source.bookSourceName}</span>
@@ -637,7 +665,7 @@ export default function DiscoverPage() {
               )}
             </aside>
 
-            <section className="explore-pane explore-result-pane">
+            <section className="explore-pane explore-result-pane" ref={exploreResultsRef} tabIndex={0} aria-label="分类书籍">
               {hasSelection ? (
                 <>
                   <div className="explore-result-head">

@@ -3,6 +3,12 @@ import type { BookSource } from "../api/types";
 /** 未分组书源在聚合列表中的固定名称 */
 export const UNGROUPED_SOURCE_GROUP = "未分组";
 
+export const matchesSourceQuery = (source: BookSource, query: string): boolean => {
+  const keyword = query.trim().toLowerCase();
+  return !keyword || [source.bookSourceName, source.bookSourceGroup, source.bookSourceUrl]
+    .some((value) => value?.toLowerCase().includes(keyword));
+};
+
 /** 书源是否提供分类发现入口：必须有 exploreUrl，且没有被显式关闭探索 */
 export const hasExploreEntry = (source: BookSource): boolean => {
   if (source.enabledExplore === false) return false;

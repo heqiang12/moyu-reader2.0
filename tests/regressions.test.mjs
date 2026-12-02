@@ -24,7 +24,7 @@ const { acceleratorFromKey } = await import(shortcutsURL);
 const visualLineURL = await sourceModule("../src/lib/visualLine.ts");
 const { buildVisualLines, buildParagraphs } = await import(visualLineURL);
 const sourcesLibURL = await sourceModule("../src/lib/sources.ts");
-const { groupExploreSources, collectSourceGroupNames, hasExploreEntry, splitSourceGroupNames, UNGROUPED_SOURCE_GROUP } = await import(sourcesLibURL);
+const { groupExploreSources, collectSourceGroupNames, hasExploreEntry, matchesSourceQuery, splitSourceGroupNames, UNGROUPED_SOURCE_GROUP } = await import(sourcesLibURL);
 const clientURL = await sourceModule("../src/api/client.ts", {
   "../lib/storage": storageURL,
   "@tauri-apps/api/core": import.meta.resolve("@tauri-apps/api/core"),
@@ -337,6 +337,14 @@ test("书源分组聚合与探索规则判定", () => {
     hasExploreEntry({ bookSourceName: "x", bookSourceUrl: "x", exploreUrl: "https://a", enabledExplore: false }),
     false
   );
+});
+
+test("书源搜索匹配名称（含图标）、分组和地址，忽略大小写及首尾空格", () => {
+  const source = { bookSourceName: "📚 星河书屋", bookSourceGroup: "小说，精选", bookSourceUrl: "https://example.com/books" };
+  for (const query of ["📚", "星河", "精选", " EXAMPLE.COM ", " "]) {
+    assert.equal(matchesSourceQuery(source, query), true, query);
+  }
+  assert.equal(matchesSourceQuery({ ...source, bookSourceGroup: null }, "精选"), false);
 });
 
 test("删除书籍清理它的续读及进度，不影响其它书", async () => {
@@ -1271,7 +1279,7 @@ test("全本导出合并章节标题与正文净化并返回纯文本", async ()
   assert.equal(result.failed, 0);
 });
 
-test("发现页探索为左右两栏：仅显示有探索规则的书源，展开书源才取分类、选中分类才查书", async () => {
+test("发现页书源分组默认折叠，搜索时显示匹配书源，选中分类才查书", async () => {
   const routerURL = `data:text/javascript,${encodeURIComponent(`export const Link = "a";export const useNavigate = () => () => {};`)}`;
   const { default: DiscoverPage } = await import(await sourceModule("../src/pages/DiscoverPage.tsx", {
     ...pageImports, "react-router-dom": routerURL,
@@ -1343,18 +1351,32 @@ test("发现页探索为左右两栏：仅显示有探索规则的书源，展�
   hooks.flush();
   await settle();
 
-  // 默认不发起任何查询；无探索规则的书源不出现；分组与未分组都可见
+  // 默认只显示分组，搜索时直接显示匹配书源，清空后恢复折叠。
   assert.equal(kindCalls.length, 0);
   assert.equal(bookCalls.length, 0);
   const rendered = JSON.stringify(tree);
-  assert.ok(rendered.includes("有分类源"));
-  assert.ok(rendered.includes("未分组源"));
   assert.ok(rendered.includes("优质"));
   assert.ok(rendered.includes(UNGROUPED_SOURCE_GROUP));
-  assert.ok(!rendered.includes("无分类源"));
 
   const findClass = (needle) =>
     findElement(tree, (n) => typeof n.props?.className === "string" && n.props.className.includes(needle));
+  const findSourceSearch = () => findElement(tree, (n) => n.props?.["aria-label"] === "搜索书源");
+
+  assert.equal(findClass("explore-group-head").props["aria-expanded"], false);
+  assert.ok(!findClass("explore-source-head"));
+  findSourceSearch().props.onChange({ target: { value: "未分组源" } });
+  tree = hooks.render(DiscoverPage);
+  assert.ok(JSON.stringify(findClass("explore-source-head")).includes("未分组源"));
+  findSourceSearch().props.onChange({ target: { value: "" } });
+  tree = hooks.render(DiscoverPage);
+  assert.ok(!findClass("explore-source-head"));
+
+  findClass("explore-group-head").props.onClick();
+  tree = hooks.render(DiscoverPage);
+  assert.equal(findClass("explore-group-head").props["aria-expanded"], true);
+  assert.ok(JSON.stringify(tree).includes("有分类源"));
+  assert.ok(!JSON.stringify(tree).includes("无分类源"));
+  assert.equal(kindCalls.length, 0);
 
   // 展开书源 → 才拉分类，且不查书
   findClass("explore-source-head").props.onClick();
@@ -2467,4 +2489,3 @@ test("R9: Windows 纯 Rust 构建覆盖配置存在且仅清空 build.features",
   const rustConf = JSON.parse(await readFile(new URL("../src-tauri/tauri.rust.json", import.meta.url), "utf8"));
   assert.deepEqual(rustConf, { build: { features: [] } });
 });
-
