@@ -89,19 +89,28 @@ pub(crate) fn parse_sources_json_text(raw: &str) -> Result<Vec<BookSource>, Stri
     };
 
     let mut sources = Vec::new();
-    for item in items {
-        let value = match item {
-            Value::String(inner) => match serde_json::from_str::<Value>(inner.trim()) {
-                Ok(v) => v,
-                Err(_) => continue,
-            },
-            other => other,
+    let mut first_error = None;
+    for (index, item) in items.into_iter().enumerate() {
+        let parsed: serde_json::Result<BookSource> = match item {
+            Value::String(inner) => serde_json::from_str::<Value>(inner.trim())
+                .and_then(serde_json::from_value),
+            other => serde_json::from_value(other),
         };
-        if let Ok(source) = serde_json::from_value::<BookSource>(value) {
-            if !source.book_source_url.trim().is_empty() && !source.book_source_name.trim().is_empty() {
+        let reason = match parsed {
+            Ok(source)
+                if !source.book_source_url.trim().is_empty()
+                    && !source.book_source_name.trim().is_empty() =>
+            {
                 sources.push(source);
+                continue;
             }
-        }
+            Ok(_) => "书源名称或地址为空".into(),
+            Err(error) => error.to_string(),
+        };
+        first_error.get_or_insert_with(|| format!("第 {} 条书源无效：{reason}", index + 1));
+    }
+    if sources.is_empty() {
+        return Err(first_error.unwrap_or_else(|| "没有可导入的书源，列表为空".into()));
     }
     Ok(sources)
 }
@@ -903,6 +912,25 @@ mod tests {
         assert_eq!(arr.len(), 1);
         let wrapped = parse_sources_json_text(r#"{"bookSources":[{"bookSourceName":"B","bookSourceUrl":"https://b.test"}]}"#).unwrap();
         assert_eq!(wrapped[0].book_source_name, "B");
+    }
+
+    #[test]
+    fn imports_numeric_string_update_time_and_reports_all_invalid_sources() {
+        let sources = parse_sources_json_text(r#"[
+            {"bookSourceName":"坏书源","bookSourceUrl":"https://bad.test","lastUpdateTime":"oops"},
+            {"bookSourceName":"®️爱丽丝书屋","bookSourceUrl":"https://www.alicesw.com","lastUpdateTime":"1796012216638"},
+            {"bookSourceName":"数字时间","bookSourceUrl":"https://example.test","lastUpdateTime":1796012216638}
+        ]"#).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].book_source_name, "®️爱丽丝书屋");
+        assert_eq!(sources[0].last_update_time, Some(1796012216638));
+        assert_eq!(sources[1].last_update_time, sources[0].last_update_time);
+
+        let error = parse_sources_json_text(r#"[
+            {"bookSourceName":"坏书源","bookSourceUrl":"https://bad.test","lastUpdateTime":"oops"}
+        ]"#).unwrap_err();
+        assert!(error.contains("lastUpdateTime"), "{error}");
+        assert!(parse_sources_json_text("[]").is_err());
     }
 
     #[tokio::test]

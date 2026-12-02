@@ -221,7 +221,11 @@ pub struct BookSource {
     pub custom_order: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_source_update_time",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_update_time: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub book_source_comment: Option<String>,
@@ -258,6 +262,30 @@ pub struct BookSource {
     // 未支持的Legado字段仍原样保留，启停或重新保存不能删掉它们。
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn deserialize_source_update_time<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Timestamp {
+        Number(i64),
+        Text(String),
+    }
+
+    let timestamp = Option::<Timestamp>::deserialize(deserializer)
+        .map_err(|_| serde::de::Error::custom("lastUpdateTime 必须是整数或整数字符串"))?;
+    match timestamp {
+        Some(Timestamp::Number(value)) => Ok(Some(value)),
+        Some(Timestamp::Text(value)) => value
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("lastUpdateTime 不是有效的整数")),
+        None => Ok(None),
+    }
 }
 
 impl BookSource {
