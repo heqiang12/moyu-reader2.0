@@ -42,7 +42,8 @@ fn book_from_item(item_html: &str, rule_search: &RuleSearch, source: &BookSource
         .map(|url| crate::engine::resolve_url(Some(rules.base_url), &url));
     rules.book = Some(book.clone());
     book.book_url = rules.first(item_html, rule_search.book_url.as_deref().unwrap_or(""))?.unwrap_or_default();
-    if book.book_url.trim().is_empty() { return Ok(None); }
+    // Legado 在 bookUrl 提取为空时回退到当前页地址，不会丢弃这本书。
+    if book.book_url.trim().is_empty() { book.book_url = rules.base_url.to_string(); }
     book.book_url = crate::engine::resolve_url(Some(rules.base_url), &book.book_url);
     rules.book = Some(book.clone());
     if let Some(rule) = rule_search.extra.get("tocUrl").and_then(serde_json::Value::as_str) {
@@ -122,21 +123,22 @@ impl PageBudget {
 
 /// 拆分 Legado 地址尾部的请求选项，包括逗号后的空白。
 pub(crate) fn split_search_url(raw: &str, template_page: Option<i32>) -> Result<(&str, Option<serde_json::Value>), String> {
-    let mut invalid = None;
+    let mut first_cut = None;
     let mut attempts = 0;
     for (idx, _) in raw.rmatch_indices(',') {
         let tail = raw[idx + 1..].trim();
         if !tail.starts_with('{') { continue; }
         attempts += 1;
-        if attempts > 256 { return Err("请求选项切分超过256次安全限制".into()); }
+        if attempts > 256 { break; }
+        first_cut.get_or_insert(idx);
         let prepared = template_page.map(|page| quote_json_templates(tail, page));
         match parse_request_json(prepared.as_deref().unwrap_or(tail)) {
             Ok(value) if value.is_object() => return Ok((raw[..idx].trim(), Some(value))),
-            Err(error) => invalid = Some(format!("书源请求选项无效: {error}")),
-            _ => (),
+            // Legado 在选项 JSON 无效时忽略选项，仍按逗号前的基本 URL 请求。
+            _ => continue,
         }
     }
-    match invalid { Some(error) => Err(error), None => Ok((raw, None)) }
+    match first_cut { Some(idx) => Ok((raw[..idx].trim(), None)), None => Ok((raw, None)) }
 }
 
 // 裸key只转成字符串占位，不插入用户输入；page是爬虫自身的整数。
@@ -224,11 +226,14 @@ pub(crate) fn json_headers(value: Option<&serde_json::Value>) -> Result<reqwest:
     let mut map = reqwest::header::HeaderMap::new();
     let Some(value) = value else { return Ok(map); };
     let object = match value {
-        serde_json::Value::String(text) => parse_request_json(text)
-            .map_err(|e| format!("书源请求头必须是JSON对象: {e}"))?,
+        // Legado 对非 JSON 的 header 字段静默忽略（常见于直接写 UA 字符串的旧源）。
+        serde_json::Value::String(text) => match parse_request_json(text) {
+            Ok(value) => value,
+            Err(_) => return Ok(map),
+        },
         other => other.clone(),
     };
-    let pairs = object.as_object().ok_or("书源请求头必须是JSON对象")?;
+    let Some(pairs) = object.as_object() else { return Ok(map); };
     if pairs.len() > 64 { return Err("书源请求头超过64项安全限制".into()); }
     for (name, value) in pairs {
         let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
@@ -262,7 +267,10 @@ fn build_source_request(raw: &str, rules: &SourceRules<'_>, expand_templates: bo
     let keyword = rules.key;
     let scripted = expand_templates && (raw.trim_start().starts_with("@js:") || raw.contains("<js>"));
     let raw = if scripted {
-        rules.single("", raw)?.ok_or("书源搜索脚本没有返回地址")?
+        rules.url_script.set(true);
+        let value = rules.single("", raw);
+        rules.url_script.set(false);
+        value?.ok_or("书源搜索脚本没有返回地址")?
     } else { raw.to_string() };
     let template_page = if expand_templates && !scripted { Some(rules.page) } else { None };
     let (raw_url, options) = split_search_url(&raw, template_page)?;
@@ -280,7 +288,7 @@ fn build_source_request(raw: &str, rules: &SourceRules<'_>, expand_templates: bo
     let (key_bytes, _, invalid_key) = encoding.encode(keyword);
     if invalid_key { return Err(format!("搜索词不能按 {charset} 编码")); }
     let encoded_key = if escape { escape_field(keyword) } else { urlencoding::encode_binary(&key_bytes).into_owned() };
-    // 完整JS地址已经计算完毕，不能把它携带的用户输入再次当成模板执行。
+    // 脚本生成的地址保持原样，避免把用户输入再次当成模板执行。
     let expand = |text: &str, key: &str| if scripted || !expand_templates { Ok(text.to_string()) } else { rules.expand_search(text, key) };
     let url = crate::engine::resolve_url(Some(rules.base_url), &expand(raw_url, &encoded_key)?);
     let parsed_url = url::Url::parse(&url).map_err(|e| format!("书源请求地址无效: {e}"))?;
@@ -593,13 +601,17 @@ impl Crawler {
         let raw_explore = if raw_explore.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("@js:")) {
             let client = self.client.clone();
             let rules = SourceRules::new(&source, &client, &source.book_source_url);
-            let result = rules.single("", raw_explore)?;
-            result.unwrap_or_default()
+            rules.url_script.set(true);
+            let result = rules.single("", raw_explore);
+            rules.url_script.set(false);
+            result?.unwrap_or_default()
         } else if raw_explore.contains("<js>") {
             let client = self.client.clone();
             let rules = SourceRules::new(&source, &client, &source.book_source_url);
-            let result = rules.single("", raw_explore)?;
-            result.unwrap_or_default()
+            rules.url_script.set(true);
+            let result = rules.single("", raw_explore);
+            rules.url_script.set(false);
+            result?.unwrap_or_default()
         } else {
             raw_explore.to_string()
         };
@@ -612,7 +624,7 @@ impl Crawler {
 
         // 格式 1：JSON 数组
         if raw_explore.starts_with('[') {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_explore) {
+            if let Some(val) = parse_explore_json(raw_explore) {
                 if let Some(arr) = val.as_array() {
                     for item in arr {
                         let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -668,33 +680,26 @@ impl Crawler {
             .get_rule_explore()
             .ok_or_else(|| "书源缺少 ruleExplore/ruleSearch 规则".to_string())?;
 
-        // 处理分页宏: {{page}} 或 <,_{{page}}>
-        let mut target_url = kind_url.to_string();
-        let page_str = page.to_string();
-        if target_url.contains("<,") && target_url.contains('>') {
-            let re_pattern = if page <= 1 { "" } else { &format!("_{}", page) };
-            if let Some(start) = target_url.find("<,") {
-                if let Some(end) = target_url.find('>') {
-                    let before = &target_url[..start];
-                    let after = &target_url[end + 1..];
-                    target_url = format!("{}{}{}", before, re_pattern, after);
-                }
-            }
-        }
-        target_url = target_url.replace("{{page}}", &page_str);
-        target_url = target_url.replace("{page}", &page_str);
-
-        // 使用和搜索相同的请求管线：解析 Legado 请求选项 `,{...}` 并传递书源自定义 header
+        // 使用和搜索相同的请求管线：解析 Legado 请求选项 `,{...}`、展开 {{page}} 并传递书源自定义 header
         let source_variables = self.source_variables(&source.book_source_url)?;
         let headers = self.request_headers(&source, &source_variables).await?;
         let explore_source = source.clone();
         let client_for_request = self.client.clone();
+        let kind_url = kind_url.to_string();
         let request = tokio::task::spawn_blocking(move || {
             let mut rules = SourceRules::new(&explore_source, &client_for_request, &explore_source.book_source_url);
             rules.page = page;
             rules.source_variables = source_variables;
             rules.request_headers = Some(headers.clone());
-            build_source_request(&target_url, &rules, false, &headers)
+            let scripted = kind_url.trim_start().starts_with("@js:") || kind_url.contains("<js>");
+            if !scripted { return build_source_request(&kind_url, &rules, true, &headers); }
+            // 发现脚本先生成地址，再展开地址里的 {{...}} 和页码模板（与 Legado 的 AnalyzeUrl 顺序一致）。
+            rules.url_script.set(true);
+            let target = rules.single("", &kind_url);
+            rules.url_script.set(false);
+            let target = target?.ok_or("书源发现脚本没有返回地址")?;
+            let target = if target.contains("{{") { rules.expand_search(&target, "")? } else { target };
+            build_source_request(&target, &rules, false, &headers)
         }).await.map_err(|e| format!("构造发现请求失败: {e}"))??;
 
         let (html, base) = self.fetch_page(&request, &mut PageBudget::new(1)).await
@@ -1073,6 +1078,43 @@ impl ValidationSession {
     pub async fn shutdown(&self) {}
 }
 
+/// 书源发现页 JSON 常见宽松写法：单引号、无引号键、字符串内裸换行。
+fn parse_explore_json(text: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(text).ok()
+        .or_else(|| json5::from_str(text).ok())
+        .or_else(|| serde_json::from_str(&escape_control_in_strings(text)).ok())
+        .or_else(|| json5::from_str(&escape_control_in_strings(text)).ok())
+}
+
+/// GSON 会把字符串里的裸换行原样写出，标准 JSON 不允许。
+fn escape_control_in_strings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let (mut in_string, mut escaped) = (false, false);
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            } else if ch.is_control() {
+                match ch {
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push_str(&format!("\\u{:04x}", ch as u32)),
+                }
+                continue;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1296,9 +1338,14 @@ mod tests {
         let body = request.body.unwrap();
         let fields: Vec<_> = url::form_urlencoded::parse(&body).into_owned().collect();
         assert_eq!(fields, vec![("searchkey".into(), "三体 & +".into()), ("page".into(), "1".into())]);
-        for options in ["{webView:true}", "{method:'DELETE'}", "{headers:{Bad:1}}", "{headers:{'X-Bad':'one\\r\\nX-Injected: two'}}", "{headers:java.ajax('https://other.test')}", "{body:'id'='search-form'}"] {
+        for options in ["{webView:true}", "{method:'DELETE'}", "{headers:{Bad:1}}", "{headers:{'X-Bad':'one\\r\\nX-Injected: two'}}"] {
             source.search_url = Some(format!("/search,{options}"));
             assert!(build_request(&source, "三体").is_err(), "不应接受: {options}");
+        }
+        // 选项 JSON 无法解析时按 Legado 的容错忽略选项，仍按基础 URL 请求。
+        for options in ["{headers:java.ajax('https://other.test')}", "{body:'id'='search-form'}"] {
+            source.search_url = Some(format!("/search,{options}"));
+            assert!(build_request(&source, "三体").unwrap().body.is_none(), "应忽略: {options}");
         }
         assert!(parse_request_json("{x:'[[[{{{',/* [ { */ y:{a:1},}").is_ok());
         assert!(parse_request_json(&format!("{}0{}", "[".repeat(17), "]".repeat(17))).unwrap_err().contains("16层"));
@@ -1349,7 +1396,7 @@ mod tests {
         let literal = "/search,{method:'POST',body:{keyword:'{{key}}'}}";
         let request = build_source_request(literal, &rules, false, &Default::default()).unwrap();
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&request.body.unwrap()).unwrap()["keyword"], "{{key}}");
-        assert!(build_source_request("/search,{body:{keyword:{{key}}}}", &rules, false, &Default::default()).is_err());
+        assert!(build_source_request("/search,{body:{keyword:{{key}}}}", &rules, false, &Default::default()).unwrap().body.is_none());
         assert!(parse_request_json("{headers:java.ajax('https://other.test')}").is_err());
         assert_eq!(quote_json_templates("{x:{{key}}, /* '\" {{page}} */ y:{{page}}}", 7), "{x:\"{{key}}\", /* '\" {{page}} */ y:7}");
     }
@@ -1399,12 +1446,13 @@ mod tests {
             r#"/search, {"method":"GET","body":"q={{key}}"}"#,
             r#"/search, {"method":"POST","body":"q={{java.getCookie()}}"}"#,
             r#"/search, {"webView":true}"#,
-            r#"/search, {"method":"POST""#,
-            "{{cookie.removeCookie('https://other.test')}}/search?q={{key}}",
         ] {
             source.search_url = Some(raw.to_string());
             assert!(build_request(&source, "三体").is_err(), "{raw}");
         }
+        // 选项 JSON 截断时忽略选项，按基础 URL 请求。
+        source.search_url = Some(r#"/search, {"method":"POST""#.into());
+        assert_eq!(build_request(&source, "三体").unwrap().url, "https://s.test/search");
     }
 
     #[test]
@@ -1448,6 +1496,29 @@ mod tests {
         assert_eq!(books[0].name, "三体");
         assert_eq!(books[0].author, "刘慈欣");
         assert_eq!(books[1].book_url, "https://s.test/2");
+    }
+
+    #[test]
+    fn test_json_search_array_node_and_plain_relative_book_url() {
+        // shortcut: Legado 源常见的 {$.x} 单花括号占位不做展开，与 Legado 一致。
+        let html = r#"{"status":"1","searchResult":{"count":"1","data":[{"bookId":"7304","bookName":"斗罗大陆之龙王穿越"}]}}"#;
+        let source = BookSource {
+            book_source_url: "https://hareading.com".to_string(),
+            ..Default::default()
+        };
+        let rule = RuleSearch {
+            book_list: Some("$.searchResult.data".to_string()),
+            name: Some("$.bookName".to_string()),
+            book_url: Some("/books?bookId={$.bookId}".to_string()),
+            ..Default::default()
+        };
+        let client = NetworkClient::new().unwrap();
+        let mut rules = SourceRules::new(&source, &client, &source.book_source_url);
+        // 单花括号 + 前导斜杠在 Legado 里按 XPath 处理，提取为空；此时回退当前页地址而不是丢书。
+        let books = parse_books_from_html(html, &rule, &source, &mut rules, &Database::new_in_memory().unwrap()).unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].name, "斗罗大陆之龙王穿越");
+        assert_eq!(books[0].book_url, "https://hareading.com");
     }
 
     #[tokio::test]
@@ -1956,5 +2027,14 @@ mod tests {
         assert!(db.get_rule_context(&origin, &book, &chapters[1].url).unwrap().variables.is_empty());
 
         srv.abort();
+    }
+
+    #[test]
+    fn test_parse_explore_json_lenient() {
+        let gson = "[\n{\"title\":\"推荐\",\"url\":\"@js:\ntime=1\"}\n]";
+        let parsed = parse_explore_json(gson).unwrap();
+        assert_eq!(parsed[0]["url"], "@js:\ntime=1");
+        let single = "[{'title':'榜单','url':''},]";
+        assert_eq!(parse_explore_json(single).unwrap()[0]["title"], "榜单");
     }
 }

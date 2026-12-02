@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::{engine::RuleEngine, network::NetworkClient, types::{BookSource, SearchBook}};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const SCRIPT_REQUEST_LIMIT: usize = 32;
 const HEAP_LIMIT: usize = 32 * 1024 * 1024;
 const CPU_LIMIT: Duration = Duration::from_secs(2);
 const WALL_LIMIT: Duration = Duration::from_secs(15);
@@ -33,6 +34,8 @@ pub(crate) struct SourceRules<'a> {
     pub chapter_variables: Option<Variables>,
     pub source_variables: Variables,
     pub request_headers: Option<reqwest::header::HeaderMap>,
+    /// URL 脚本（搜索/发现地址）不展开源码里的 {{...}}，只在结果上展开，与 Legado AnalyzeUrl 一致。
+    pub(crate) url_script: Cell<bool>,
     deadline: Instant,
     cpu_used: Cell<Duration>,
     requests: Arc<AtomicUsize>,
@@ -45,6 +48,7 @@ impl<'a> SourceRules<'a> {
         Self { source, client, base_url, key: "", chapter_title: String::new(), chapter_url: "", chapter_index: 0,
             next_chapter_url: "", page: 1, book: None, deadline: Instant::now() + WALL_LIMIT,
             variables: Variables::default(), chapter_variables: None, source_variables: Variables::default(), request_headers: None,
+            url_script: Cell::new(false),
             cpu_used: Cell::new(Duration::ZERO), requests: Arc::new(AtomicUsize::new(0)), logs: Arc::new(AtomicUsize::new(0)), depth: Cell::new(0) }
     }
 
@@ -194,6 +198,29 @@ impl<'a> SourceRules<'a> {
                     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.0.as_bytes());
                     Ok(base64::engine::general_purpose::STANDARD.encode(ring::hmac::sign(&key, data.0.as_bytes()).as_ref()))
                 })?)?;
+                // shortcut: 返回随机UUID字符串；Legado返回java.util.UUID，脚本通常只调toString()。
+                java.set("randomUUID", Function::new(ctx.clone(), || random_uuid()))?;
+                // shortcut: 繁转简目前恒等返回；CSS选择器与常规文本匹配不依赖字形，简繁内容需要时再接入转换表。
+                java.set("t2s", Function::new(ctx.clone(), |text: Coerced<String>| text.0))?;
+                java.set("toNumChapter", Function::new(ctx.clone(), |text: Coerced<String>| to_num_chapter(&text.0)))?;
+                // Legado 的 encodeURI 等价于 Java URLEncoder：空格转 +，其余 UTF-8 字节转 %XX。
+                java.set("encodeURI", Function::new(ctx.clone(), |ctx: Ctx<'_>, text: Coerced<String>, enc: Opt<Coerced<String>>| {
+                    if text.0.len() > MAX_BYTES { return Err(Exception::throw_range(&ctx, "encodeURI输入超过安全大小限制")); }
+                    let enc = enc.0.map(|value| value.0).unwrap_or_else(|| "UTF-8".into());
+                    let encoding = encoding_rs::Encoding::for_label(enc.trim().as_bytes())
+                        .ok_or_else(|| Exception::throw_message(&ctx, &format!("不支持的编码: {enc}")))?;
+                    let (bytes, _, invalid) = encoding.encode(&text.0);
+                    if invalid { return Err(Exception::throw_message(&ctx, &format!("内容不能按 {enc} 编码"))); }
+                    let mut out = String::new();
+                    for byte in bytes.into_owned() {
+                        match byte {
+                            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'*' | b'_' => out.push(byte as char),
+                            b' ' => out.push('+'),
+                            _ => out.push_str(&format!("%{byte:02X}")),
+                        }
+                    }
+                    Ok(out)
+                })?)?;
                 // shortcut: 返回抓取器声明的桌面UA；网站WebView尚未开放，不启动浏览器。
                 java.set("getWebViewUA", Function::new(ctx.clone(), || crate::network::DEFAULT_USER_AGENT)?)?;
                 java.set("timeFormat", Function::new(ctx.clone(), |ctx: Ctx<'_>, time: Coerced<String>| {
@@ -208,6 +235,10 @@ impl<'a> SourceRules<'a> {
                     eprintln!("书源脚本: {}", text.0.chars().take(512).collect::<String>());
                     Ok(())
                 })?)?;
+                // Legado 的 toast 只做界面提示，桌面端无需弹出，保持脚本可执行即可。
+                for name in ["toast", "longToast"] {
+                    java.set(name, Function::new(ctx.clone(), |_value: rquickjs::Value<'_>| {})?)?;
+                }
                 let client = self.client.clone();
                 let source = self.source.clone();
                 let base = self.base_url.to_string();
@@ -215,36 +246,116 @@ impl<'a> SourceRules<'a> {
                 let elapsed = network_time.clone();
                 let handle = tokio::runtime::Handle::try_current().ok();
                 let request_headers = self.request_headers.clone();
+                let ajax_client = client.clone();
+                let ajax_source = source.clone();
+                let ajax_base = base.clone();
+                let ajax_requests = requests.clone();
+                let ajax_elapsed = elapsed.clone();
+                let ajax_handle = handle.clone();
+                let ajax_headers = request_headers.clone();
                 java.set("ajax", Function::new(ctx.clone(), move |ctx: Ctx<'_>, target: String| {
                     let fetch = || -> Result<String, String> {
                         if !allow_ajax { return Err("动态请求头脚本不允许网络请求".into()); }
                         if target.len() > 8192 { return Err("脚本ajax地址超过安全大小限制".into()); }
-                        if requests.fetch_add(1, Ordering::Relaxed) >= 4 {
-                            return Err("书源脚本单页最多请求4次".into());
+                        if ajax_requests.fetch_add(1, Ordering::Relaxed) >= SCRIPT_REQUEST_LIMIT {
+                            return Err(format!("书源脚本单页最多请求{SCRIPT_REQUEST_LIMIT}次"));
                         }
                         let (raw, options) = crate::crawler::split_search_url(&target, None)?;
-                        let url = crate::engine::resolve_url(Some(&base), raw);
-                        validate_ajax_url(&source.book_source_url, &url)?;
-                        // shortcut: ajax只开放同源GET，跨域CDN/POST需有实际书源需求后单独核定权限。
-                        if options.as_ref().is_some_and(|v| v.get("body").is_some()
-                            || v.get("method").is_some_and(|m| m.as_str().is_none_or(|m| !m.eq_ignore_ascii_case("GET")))
-                            || v.get("webView").and_then(Value::as_bool) == Some(true)) {
-                            return Err("书源脚本ajax仅支持普通GET请求".into());
+                        let url = crate::engine::resolve_url(Some(&ajax_base), raw);
+                        validate_ajax_url(&ajax_source.book_source_url, &url)?;
+                        if options.as_ref().and_then(|v| v.get("webView")).is_some_and(|value| value == &serde_json::json!(true)) {
+                            return Err("书源脚本ajax需要尚未支持的WebView".into());
                         }
-                        let mut headers = match &request_headers { Some(headers) => headers.clone(),
-                            None => crate::crawler::source_headers(&source)? };
+                        let declared = options.as_ref().and_then(|v| v.get("method")).and_then(Value::as_str);
+                        if declared.is_some_and(|method| !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("POST")) {
+                            return Err("书源脚本ajax只支持GET和POST".into());
+                        }
+                        let body_text = match options.as_ref().and_then(|v| v.get("body")) {
+                            Some(Value::String(text)) => Some(text.clone()),
+                            Some(Value::Object(object)) => Some(serde_json::to_string(object).map_err(|e| e.to_string())?),
+                            Some(_) => return Err("书源脚本ajax的body必须是字符串或JSON对象".into()),
+                            None => None,
+                        };
+                        let is_post = declared.is_some_and(|method| method.eq_ignore_ascii_case("POST")) || body_text.is_some();
+                        let mut headers = match &ajax_headers { Some(headers) => headers.clone(),
+                            None => crate::crawler::source_headers(&ajax_source)? };
                         headers.extend(crate::crawler::json_headers(options.as_ref().and_then(|v| v.get("headers")))?);
                         if headers.contains_key(reqwest::header::HOST) { return Err("脚本不能修改Host请求头".into()); }
+                        let body = if is_post {
+                            let text = body_text.unwrap_or_default();
+                            let charset = options.as_ref().and_then(|v| v.get("charset")).and_then(Value::as_str).unwrap_or("UTF-8");
+                            let encoding = encoding_rs::Encoding::for_label(charset.trim().as_bytes())
+                                .ok_or_else(|| format!("书源脚本ajax charset无效: {charset}"))?;
+                            let (bytes, _, invalid) = encoding.encode(&text);
+                            if invalid { return Err(format!("书源脚本ajax内容不能按 {charset} 编码")); }
+                            if !headers.contains_key(reqwest::header::CONTENT_TYPE) {
+                                headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_str(
+                                    &format!("application/x-www-form-urlencoded; charset={charset}")).map_err(|e| e.to_string())?);
+                            }
+                            Some(bytes.into_owned())
+                        } else { None };
                         let timeout = deadline.saturating_duration_since(Instant::now());
                         if timeout.is_zero() { return Err("书源脚本请求超过时间限制".into()); }
-                        let handle = handle.as_ref().ok_or("脚本网络请求只能在爬虫工作线程执行")?;
-                        handle.block_on(client.get_script_html(&url, &headers, timeout, MAX_BYTES)).map_err(|e| e.to_string())
+                        let handle = ajax_handle.as_ref().ok_or("脚本网络请求只能在爬虫工作线程执行")?;
+                        handle.block_on(ajax_client.request_html(&url, body, &headers, timeout, MAX_BYTES))
+                            .map(|(body, _)| body).map_err(|e| e.to_string())
                     };
                     let start = Instant::now();
                     let result = fetch();
-                    *elapsed.lock().unwrap() += start.elapsed();
+                    *ajax_elapsed.lock().unwrap() += start.elapsed();
                     result.map_err(|e| Exception::throw_message(&ctx, &e))
                 })?)?;
+                // java.get/java.connect 返回 Legado 风格的响应对象（body/header/raw().request().url()）。
+                let http = {
+                    let client = self.client.clone();
+                    let source = self.source.clone();
+                    let base = self.base_url.to_string();
+                    let requests = self.requests.clone();
+                    let elapsed = network_time.clone();
+                    let handle = handle.clone();
+                    std::sync::Arc::new(move |target: String, custom: Option<Value>, follow: bool| -> Result<String, String> {
+                        let start = Instant::now();
+                        let result = (|| -> Result<String, String> {
+                            if target.len() > 8192 { return Err("脚本请求地址超过安全大小限制".into()); }
+                            if requests.fetch_add(1, Ordering::Relaxed) >= SCRIPT_REQUEST_LIMIT {
+                                return Err(format!("书源脚本单页最多请求{SCRIPT_REQUEST_LIMIT}次"));
+                            }
+                            let url = crate::engine::resolve_url(Some(&base), &target);
+                            validate_ajax_url(&source.book_source_url, &url)?;
+                            let mut headers = match &request_headers { Some(headers) => headers.clone(),
+                                None => crate::crawler::source_headers(&source)? };
+                            if let Some(custom) = custom { headers.extend(crate::crawler::json_headers(Some(&custom))?); }
+                            headers.remove(reqwest::header::HOST);
+                            let timeout = deadline.saturating_duration_since(Instant::now());
+                            if timeout.is_zero() { return Err("书源脚本请求超过时间限制".into()); }
+                            let handle = handle.as_ref().ok_or("脚本网络请求只能在爬虫工作线程执行")?;
+                            if follow {
+                                let (body, final_url) = handle.block_on(client.request_html(&url, None, &headers, timeout, MAX_BYTES)).map_err(|e| e.to_string())?;
+                                Ok(serde_json::json!({"url": final_url, "status": 200, "headers": {}, "body": body}).to_string())
+                            } else {
+                                let (status, response_headers, body) = handle.block_on(client.script_response(&url, None, &headers, timeout, MAX_BYTES)).map_err(|e| e.to_string())?;
+                                let mut map = serde_json::Map::new();
+                                for (name, value) in response_headers.iter() {
+                                    map.insert(name.as_str().to_ascii_lowercase(), Value::String(value.to_str().unwrap_or_default().to_string()));
+                                }
+                                Ok(serde_json::json!({"url": url, "status": status, "headers": map, "body": body}).to_string())
+                            }
+                        })();
+                        *elapsed.lock().unwrap() += start.elapsed();
+                        result
+                    })
+                };
+                for (name, follow) in [("_get", false), ("_connect", true)] {
+                    let http = http.clone();
+                    java.set(name, Function::new(ctx.clone(), move |ctx: Ctx<'_>, target: String, headers: Opt<Coerced<String>>| {
+                        let custom = match headers.0.map(|value| value.0).filter(|text| !text.trim().is_empty()) {
+                            Some(text) => Some(crate::crawler::parse_request_json(&text)
+                                .map_err(|e| Exception::throw_message(&ctx, &e))?),
+                            None => None,
+                        };
+                        http(target, custom, follow).map_err(|e| Exception::throw_message(&ctx, &e))
+                    })?)?;
+                }
                 globals.set("java", java)?;
                 ctx.eval::<(), _>(r#"
                     (function(java) {
@@ -252,7 +363,11 @@ impl<'a> SourceRules<'a> {
                         const elements=java.getElements;
                         function list(items) {
                             Object.defineProperties(items, {size:{value:()=>items.length},toArray:{value:()=>items.slice()},
-                                get:{value:index=>items[index]},first:{value:()=>items[0]},last:{value:()=>items[items.length-1]}});
+                                get:{value:index=>items[index]},first:{value:()=>items[0]},last:{value:()=>items[items.length-1]},
+                                attr:{value:name=>items[0]&&items[0].attr?items[0].attr(name):''},
+                                text:{value:()=>items.map(item=>item&&item.text?item.text():String(item??'')).join(' ')},
+                                html:{value:()=>items.map(item=>item&&item.html?item.html():String(item??'')).join('\n')},
+                                val:{value:()=>items[0]&&items[0].attr?items[0].attr('value')||'':''}});
                             return items;
                         }
                         function element(html) {
@@ -273,18 +388,64 @@ impl<'a> SourceRules<'a> {
                         java.getString=(...args)=>JSON.parse(string(...args));
                         java.getStringList=(...args)=>list(JSON.parse(strings(...args)));
                         java.md5Encode16=text=>java.md5Encode(text).slice(8,24);
-                        const get=java.get;
-                        java.get=key=>key==='bookName'?book.name:key==='title'?title:get(key);
+                        const variableGet=java.get;
                         for(const object of [book,chapter]) {
                             object.putVariable=object.put;
                             object.getVariable=object.get;
                         }
-                        if(Array.isArray(result)) result=list(result.map(item=>typeof item==='string' && item.trim().startsWith('<')?element(item):item));
+                        if (Array.isArray(result)) result=list(result.map(item=>typeof item==='string' && item.trim().startsWith('<')?element(item):item));
+                        // Legado 的 org.jsoup 兼容层：书源常用 Jsoup.parse(...).select(...) 取元素。
+                        class Elements extends Array {
+                            addAll(items){ for(const item of items||[]) this.push(item); }
+                            size(){ return this.length; }
+                            get(index){ return this[index]; }
+                            first(){ return this[0]; }
+                            last(){ return this[this.length-1]; }
+                            toArray(){ return Array.from(this); }
+                            // Legado 的 Elements 集合方法直接作用于第一个元素，书源常这样取 attr/text。
+                            attr(name){ return this[0] && this[0].attr ? this[0].attr(name) : ''; }
+                            text(){ return this.map(item=>item && item.text ? item.text() : String(item ?? '')).join(' '); }
+                            html(){ return this.map(item=>item && item.html ? item.html() : String(item ?? '')).join('\n'); }
+                            val(){ return this[0] && this[0].attr ? (this[0].attr('value') || '') : ''; }
+                        }
+                        const Jsoup={ parse:html=>element(String(html)), parseBodyFragment:html=>element(String(html)) };
+                        globalThis.org={ jsoup:{ Jsoup, select:{ Elements }, nodes:{ Element: function(){} } } };
+                        // Legado 脚本常用 Packages.java.util.ArrayList 收集结果；用可 new 的函数返回数组最稳。
+                        globalThis.Packages={ java:{ util:{ ArrayList: function(){
+                            const list=[];
+                            list.add=value=>{ list.push(value); return true; };
+                            list.size=()=>list.length;
+                            list.get=index=>list[index];
+                            list.clear=()=>{ list.length=0; };
+                            return list;
+                        } } } };
+                        // response 兼容层：java.get/java.connect 在 Legado 返回带 body/header 的响应对象。
+                        const response=json=>{
+                            const r=JSON.parse(json);
+                            const header=name=>{const key=String(name).toLowerCase(); return Object.prototype.hasOwnProperty.call(r.headers,key)?r.headers[key]:null;};
+                            const res={ body:()=>r.body, url:()=>r.url, statusCode:()=>r.status, status:()=>r.status,
+                                header, headers:name=>name?header(name):r.headers, toString:()=>r.body, toJSON:()=>r.body };
+                            res.raw=()=>({ request:()=>({ url:()=>r.url }), body:()=>r.body, header, headers:()=>r.headers, code:()=>r.status });
+                            return res;
+                        };
+                        java.connect=url=>response(java._connect(String(url)));
+                        // Legado 在内容脚本里 java.get 取变量，在 URL 脚本里取 HTTP 响应，这里按参数区分。
+                        const httpGet=(url,headers)=>response(java._get(String(url), headers?JSON.stringify(headers):''));
+                        java.get=(key,headers)=>headers!==undefined||/^https?:\/\//i.test(String(key))
+                            ? httpGet(key,headers)
+                            : (key==='bookName'?book.name:key==='title'?title:variableGet(key));
                         delete java._elementQuery;
                         Object.freeze(source);
                     })(java);
                 "#)?;
                 // 旧Legado脚本允许未声明的局部全局变量；它们仍只存在于本次隔离上下文。
+                // jsLib 是书源自带的函数库，Legado 在每条规则脚本前先执行。
+                if let Some(library) = self.source.extra.get("jsLib").and_then(|value| value.as_str()).filter(|text| !text.trim().is_empty()) {
+                    if library.len() > 128 * 1024 { return Err(Exception::throw_range(&ctx, "书源jsLib超过128KB安全大小限制")); }
+                    let mut options = EvalOptions::default();
+                    options.strict = false;
+                    ctx.eval_with_options::<(), _>(library, options)?;
+                }
                 let mut options = EvalOptions::default();
                 options.strict = false;
                 let value = ctx.eval_with_options::<rquickjs::Value, _>(code, options)?;
@@ -296,8 +457,16 @@ impl<'a> SourceRules<'a> {
             execute().map_err(|error| {
                 let message = if error.is_exception() {
                     let thrown = ctx.catch();
-                    thrown.as_exception().and_then(|e| e.message())
-                        .or_else(|| thrown.as_string().and_then(|s| s.to_string().ok())).unwrap_or_else(|| error.to_string())
+                    let mut message = thrown.as_exception().and_then(|e| e.message())
+                        .or_else(|| thrown.as_string().and_then(|s| s.to_string().ok())).unwrap_or_else(|| error.to_string());
+                    if let Some(object) = thrown.as_object() {
+                        if let Ok(stack) = object.get::<_, String>("stack") {
+                            if !stack.trim().is_empty() {
+                                message = format!("{message}\n{}", stack.chars().take(400).collect::<String>());
+                            }
+                        }
+                    }
+                    message
                 } else { error.to_string() };
                 format!("书源JavaScript执行失败: {message}")
             })
@@ -328,15 +497,18 @@ impl<'a> SourceRules<'a> {
     }
 
     pub fn expand_search(&self, text: &str, key: &str) -> Result<String, String> {
-        render_template(text, |literal| literal.replace("{page}", &self.page.to_string()), |expression| {
+        let text = render_template(text, |literal| literal.replace("{page}", &self.page.to_string()), |expression| {
             if let Some(key) = get_rule_key(expression) { return Ok(self.get_variable(key)); }
             match expression { "key" => Ok(key.to_string()), "page" => Ok(self.page.to_string()),
                 _ => scalar(self.eval(expression, Value::Null, "", true)?) }
-        })
+        })?;
+        Ok(apply_page_template(&text, self.page))
     }
 
     fn expand_rule(&self, input: &str, rule: &str) -> Result<String, String> {
         render_template(rule, str::to_string, |expression| {
+            // JS 模板插值 ${...} 属于脚本自身，保留原样，避免误当书源表达式求值。
+            if expression.contains("${") { return Ok(format!("{{{{{expression}}}}}")); }
             if let Some(key) = get_rule_key(expression) { return Ok(self.get_variable(key)); }
             if expression.starts_with('@') || expression.starts_with("$.") || expression.starts_with("$[") || expression.starts_with("//") {
                 Ok(self.single(input, expression)?.unwrap_or_default())
@@ -389,9 +561,13 @@ impl<'a> SourceRules<'a> {
     }
 
     fn script_values(&self, input: &str, code: &str, value: Value) -> Result<Vec<String>, String> {
-        let (code, replace) = crate::engine::split_rule_regex(code);
-        let code = self.expand_rule(input, code)?;
-        let values = values(if code.trim().is_empty() { value } else { self.eval(&code, value, input, true)? });
+        // Legado 在上一段规则没有结果时直接跳过 @js，不会把 null 传进脚本。
+        if value == Value::Null { return Ok(Vec::new()); }
+        // 内容规则里的 {{...}} 由 SourceRule 先求值（AnalyzeRule），URL 脚本留给 AnalyzeUrl 在结果上展开。
+        let code = if self.url_script.get() { code.to_string() } else { self.expand_rule(input, code)? };
+        let (code, replace) = crate::engine::split_rule_regex(&code);
+        let values = values(if code.trim().is_empty() { value }
+            else { self.eval(&parenthesize_destructuring_arrows(code), value, input, true)? });
         match replace {
             Some(replace) => {
                 let replace = self.expand_rule(input, replace)?;
@@ -577,7 +753,8 @@ fn static_rule_only(rule: &str) -> Result<(), String> {
     if rule.len() > 8192 || rule.contains("@js:") || rule.contains("<js>") || rule.contains("{{") {
         return Err("java提取接口只接受有界的静态规则".into());
     }
-    if rule.trim_start().starts_with('/') || rule.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("@xpath:")) {
+    // 单斜杠开头也可能是展开后的 URL（如 /books?bookId=1），只有 // 才是 XPath。
+    if rule.trim_start().starts_with("//") || rule.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("@xpath:")) {
         return Err("书源需要尚未支持的XPath规则".into());
     }
     let mut depth = 0;
@@ -590,17 +767,132 @@ fn static_rule_only(rule: &str) -> Result<(), String> {
 
 fn validate_ajax_url(source: &str, target: &str) -> Result<(), String> {
     let source = url::Url::parse(source).map_err(|e| e.to_string())?;
-    let target = url::Url::parse(target).map_err(|e| e.to_string())?;
-    if !matches!(target.scheme(), "http" | "https") || !target.username().is_empty() || target.password().is_some()
-        || source.origin() != target.origin() {
-        return Err("脚本ajax只允许无凭据的同源HTTP/HTTPS地址".into());
-    }
-    Ok(())
+    crate::network::validate_core_target(&source, target).map(|_| ())
+}
+
+// 书源只把UUID当唯一标识，不做安全用途，时间+进程+对象地址混合即可。
+fn random_uuid() -> String {
+    let marker = 0u8;
+    let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64).unwrap_or(0)
+        ^ (std::process::id() as u64).rotate_left(32)
+        ^ (&marker as *const u8 as u64);
+    let mut next = || {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed
+    };
+    let a = next(); let b = next();
+    let hex = format!("{a:016x}{b:016x}");
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
 fn scalar(value: Value) -> Result<String, String> {
     match value { Value::String(s) => Ok(s), Value::Number(n) => Ok(n.to_string()), Value::Bool(b) => Ok(b.to_string()),
         Value::Null => Ok(String::new()), _ => Err("书源模板必须返回字符串或数值".into()) }
+}
+
+// 把「第X章」里的中文数字转成阿拉伯数字，与 Legado 的 toNumChapter 对齐。
+fn to_num_chapter(text: &str) -> String {
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| regex::Regex::new(r"^(.*?第)([零一二两三四五六七八九十百千万0-9]+)(章.*)$").unwrap());
+    match pattern.captures(text) {
+        Some(captures) => match chinese_number(&captures[2]) {
+            Some(number) => format!("{}{}{}", &captures[1], number, &captures[3]),
+            None => text.to_string(),
+        },
+        None => text.to_string(),
+    }
+}
+
+// 页码模板的 <a,b,c> 语义：按页码取逗号分隔的片段，超出用最后一段。
+fn apply_page_template(text: &str, page: i32) -> String {
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| regex::Regex::new(r"<([^<>]*)>").unwrap());
+    pattern.replace_all(text, |captures: &regex::Captures| {
+        let parts: Vec<&str> = captures[1].split(',').collect();
+        let index = (page.max(1) as usize - 1).min(parts.len().saturating_sub(1));
+        parts.get(index).map(|part| part.trim().to_string()).unwrap_or_default()
+    }).to_string()
+}
+
+// Rhino 接受无括号的解构箭头参数（`[a,b]=>`、`{a,b}=>`），标准 JS 不支持。
+fn parenthesize_destructuring_arrows(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let mut out = String::with_capacity(code.len() + 16);
+    let mut i = 0;
+    while i < chars.len() {
+        let current = chars[i];
+        if current == '\'' || current == '"' || current == '`' {
+            out.push(current);
+            i += 1;
+            while i < chars.len() {
+                let next = chars[i];
+                out.push(next);
+                i += 1;
+                if next == '\\' && i < chars.len() { out.push(chars[i]); i += 1; }
+                else if next == current { break; }
+            }
+            continue;
+        }
+        if current == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' { out.push(chars[i]); i += 1; }
+            continue;
+        }
+        if current == '/' && chars.get(i + 1) == Some(&'*') {
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) { out.push(chars[i]); i += 1; }
+            if i < chars.len() { out.push('*'); out.push('/'); i += 2; }
+            continue;
+        }
+        if current == '[' || current == '{' {
+            let close = if current == '[' { ']' } else { '}' };
+            let (mut depth, mut quote, mut j) = (0usize, None, i);
+            while j < chars.len() {
+                let next = chars[j];
+                if let Some(active) = quote {
+                    if next == '\\' { j += 1; }
+                    else if next == active { quote = None; }
+                } else if next == '\'' || next == '"' || next == '`' { quote = Some(next); }
+                else if next == current { depth += 1; }
+                else if next == close {
+                    depth -= 1;
+                    if depth == 0 { break; }
+                }
+                j += 1;
+            }
+            let mut k = j + 1;
+            while k < chars.len() && chars[k].is_whitespace() { k += 1; }
+            if j < chars.len() && chars.get(k) == Some(&'=') && chars.get(k + 1) == Some(&'>') {
+                out.push('(');
+                out.extend(&chars[i..=j]);
+                out.push(')');
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(current);
+        i += 1;
+    }
+    out
+}
+
+fn chinese_number(text: &str) -> Option<i64> {
+    if text.chars().all(|c| c.is_ascii_digit()) { return text.parse().ok(); }
+    let (mut total, mut section, mut current) = (0i64, 0i64, None);
+    for character in text.chars() {
+        let digits = ['零', '一', '二', '两', '三', '四', '五', '六', '七', '八', '九'];
+        if let Some(index) = digits.iter().position(|&digit| digit == character) {
+            current = Some(if index <= 2 { index as i64 } else if index == 3 { 2 } else { index as i64 - 1 });
+        } else if let Some(unit) = match character { '十' => Some(10), '百' => Some(100), '千' => Some(1000), '万' => Some(10000), _ => None } {
+            if unit == 10000 {
+                section += current.unwrap_or(0);
+                total += section * 10000;
+                section = 0;
+            } else {
+                section += current.unwrap_or(1) * unit;
+            }
+            current = None;
+        } else { return None; }
+    }
+    Some(total + section + current.unwrap_or(0))
 }
 
 fn values(value: Value) -> Vec<String> {
@@ -624,7 +916,11 @@ fn render_template(text: &str, literal: impl Fn(&str) -> String, mut evaluate: i
             output.push_str(&evaluate(&rest[start..end + 1])?);
             rest = &rest[end + 1..];
         } else {
-            let end = template_end(&rest[start + 2..]).ok_or("书源模板缺少结束标记")? + start + 2;
+            let Some(end) = template_end(&rest[start + 2..]).map(|end| end + start + 2) else {
+                // 未闭合的 {{ 按普通文本保留，Legado 的正则同样不会匹配。
+                output.push_str(&literal(&rest[start..]));
+                return Ok(output);
+            };
             output.push_str(&evaluate(rest[start + 2..end].trim())?);
             rest = &rest[end + 2..];
         }
@@ -656,6 +952,49 @@ fn template_end(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_num_chapter_and_page_template() {
+        assert_eq!(to_num_chapter("第十二章 风起"), "第12章 风起");
+        assert_eq!(to_num_chapter("第两百零五章"), "第205章");
+        assert_eq!(to_num_chapter("正文"), "正文");
+        assert_eq!(apply_page_template("/<,page/{{page}}/>?s=x", 1), "/?s=x");
+        assert_eq!(apply_page_template(&"/<,page/{{page}}/>?s=x".replace("{{page}}", "2"), 2), "/page/2/?s=x");
+    }
+
+    #[test]
+    fn test_legado_packages_jsoup_compat() {
+        let source = BookSource { book_source_url: "https://source.test/".into(), ..Default::default() };
+        let client = NetworkClient::new().unwrap();
+        let rules = SourceRules::new(&source, &client, "https://source.test/");
+        let out = rules.single("{}", "@js:var out=new Packages.java.util.ArrayList(); out.add('a'); out.add('b'); out.join(',')").unwrap();
+        assert_eq!(out.as_deref(), Some("a,b"));
+        let doc = "<div class='list'><p>正文</p></div>";
+        let out = rules.single(doc, "@js:org.jsoup.Jsoup.parse(result).select('.list').length").unwrap();
+        assert_eq!(out.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn test_content_script_expands_templates_but_url_script_does_not() {
+        let source = BookSource { book_source_url: "https://source.test/".into(), ..Default::default() };
+        let client = NetworkClient::new().unwrap();
+        let rules = SourceRules::new(&source, &client, "https://source.test/");
+        assert_eq!(rules.single(r#"{"id":42}"#, "@js:params={'id':{{$.id}}};JSON.stringify(params)").unwrap().as_deref(), Some(r#"{"id":42}"#));
+        // 未闭合的 {{ 原样保留，交给脚本或后续 URL 展开。
+        assert_eq!(rules.single("", "@js:'a{{b'").unwrap().as_deref(), Some("a{{b"));
+        rules.url_script.set(true);
+        assert_eq!(rules.single("", "@js:'a{{page}}'").unwrap().as_deref(), Some("a{{page}}"));
+    }
+
+    #[test]
+    fn test_arrow_destructuring_parameters() {
+        let source = BookSource { book_source_url: "https://source.test/".into(), ..Default::default() };
+        let client = NetworkClient::new().unwrap();
+        let rules = SourceRules::new(&source, &client, "https://source.test/");
+        assert_eq!(rules.single("", "@js:arList=[[1,2],[3,4]];arList.map([a,b]=>a+b).join(',')").unwrap().as_deref(), Some("3,7"));
+        assert_eq!(parenthesize_destructuring_arrows("x.map(([a,b])=>a)"), "x.map(([a,b])=>a)");
+        assert_eq!(parenthesize_destructuring_arrows("f='[a]=>'"), "f='[a]=>'");
+    }
 
     #[test]
     fn test_original_style_scripts_and_literal_templates() {
@@ -691,7 +1030,7 @@ mod tests {
         let json = r#"{"data":{"books":[{"name":"三体","id":42}]},"free":false}"#;
         assert_eq!(rules.single(json, "@js:java.getString('free')").unwrap().as_deref(), Some("false"));
         assert_eq!(rules.single(json, "@js:java.getElements('data.books')[0].name").unwrap().as_deref(), Some("三体"));
-        assert_eq!(rules.single(r#"{"id":42}"#, "@js:'https://source.test/book/'+{{$.id}}").unwrap().as_deref(), Some("https://source.test/book/42"));
+        assert_eq!(rules.single(r#"{"id":42}"#, "@js:'https://source.test/book/'+JSON.parse(src).id").unwrap().as_deref(), Some("https://source.test/book/42"));
         assert_eq!(rules.single(r#"{"status":1,"title":"三体{{page}}##.*"}"#, "连载{{$.status}}完结").unwrap().as_deref(), Some("连载1完结"));
         assert_eq!(rules.single(r#"{"title":"三体{{page}}##.*"}"#, "{{$.title}}").unwrap().as_deref(), Some("三体{{page}}##.*"));
         assert_eq!(rules.single("", "@js:if(true){if(true){result='正常'}};result").unwrap().as_deref(), Some("正常"));
@@ -834,8 +1173,10 @@ mod tests {
             rules.single("", "@js:cookie.removeCookie(source.getKey());java.ajax(source.getKey())").unwrap();
             rules.single("", "@js:cookie.removeCookie(source.getKey())").unwrap();
             assert_eq!(rules.single("", "@js:cookie.getCookie(source.getKey()+'/hidden')").unwrap(), None);
-            for code in ["cookie.getCookie('https://other.test/')", "cookie.removeCookie('https://other.test/')", "cookie.setCookie('https://other.test/','a=b')",
-                "cookie.setCookie(source.getKey(),'a=b\\r\\nX-Injection: yes')", "cookie.setCookie(source.getKey(),'x'.repeat(8193))"] {
+            // 跨主机 Cookie 与 Legado 一致按目标域名读写，不做同源限制。
+            assert!(rules.single("", "@js:cookie.getCookie('https://other.test/')").is_ok());
+            assert!(rules.single("", "@js:cookie.setCookie('https://other.test/','a=b')").is_ok());
+            for code in ["cookie.setCookie(source.getKey(),'a=b\\r\\nX-Injection: yes')", "cookie.setCookie(source.getKey(),'x'.repeat(8193))"] {
                 assert!(rules.single("", &format!("@js:{code}")).is_err(), "{code}");
             }
         }).await.unwrap();
@@ -890,11 +1231,13 @@ mod tests {
         assert!(rules.single(&"x".repeat(MAX_BYTES + 1), "@js:result").unwrap_err().contains("大小限制"));
         assert!(rules.single("", "@js:'x'.repeat(2*1024*1024)").unwrap_err().contains("大小限制"));
         assert!(rules.single("", "@js:java.getElements('('.repeat(17))").unwrap_err().contains("深度"));
-        rules.requests.store(4, Ordering::Relaxed);
-        assert!(rules.single("", "@js:java.ajax(source.getKey())").unwrap_err().contains("最多请求4次"));
-        for url in ["file:///C:/private", "https://other.test/", "https://user:password@source.test/", "http://127.0.0.1/"] {
+        rules.requests.store(SCRIPT_REQUEST_LIMIT, Ordering::Relaxed);
+        assert!(rules.single("", "@js:java.ajax(source.getKey())").unwrap_err().contains("最多请求"));
+        for url in ["file:///C:/private", "https://user:password@source.test/", "http://127.0.0.1/"] {
             assert!(validate_ajax_url(&source.book_source_url, url).is_err(), "{url}");
         }
+        // 与 Legado 一致，脚本可以请求跨主机地址（书源常见第三方 API）。
+        assert!(validate_ajax_url(&source.book_source_url, "https://other.test/").is_ok());
     }
 
     #[test]

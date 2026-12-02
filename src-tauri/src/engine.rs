@@ -29,7 +29,16 @@ impl RuleEngine {
         let attr = if parts.len() > 1 { parts.pop().map(|s| s.trim().to_string()) } else { None };
         let raw_sel = parts.join(" ");
 
-        // 转换 Legado 简写格式: class.name -> .name, tag.name -> name, id.name -> #name
+        // Legado 简写: class.a b 表示同一元素同时含 a、b 两个 class。
+        // shortcut: 只处理纯 class 名列表；class.a tag.b 这类混合链按原分段方式近似。
+        if let Some(rest) = raw_sel.strip_prefix("class.").or_else(|| raw_sel.strip_prefix("class ")) {
+            let names: Vec<&str> = rest.split_whitespace().collect();
+            if names.len() > 1 && names.iter().all(|name| name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')) {
+                return (names.iter().map(|name| format!(".{name}")).collect::<Vec<_>>().join(""), attr);
+            }
+        }
+
+        // 其他写法保持分段转换: class.name -> .name, tag.name -> name, id.name -> #name
         let mut selector = String::new();
         let tokens: Vec<&str> = raw_sel.split_whitespace().collect();
         for (i, token) in tokens.iter().enumerate() {
@@ -86,6 +95,14 @@ impl RuleEngine {
 
         // 分离基础选择器与正则替换后缀: "h3@a@text##.*\\]" -> base: "h3@a@text", regex: "##.*\\]"
         let (base_rule, regex_rule) = split_rule_regex(rule_str);
+
+        // 纯替换规则（如 "##=\"newWebView\\('([^']+)'##$1###"）直接作用于输入原文。
+        if base_rule.is_empty() {
+            if let Some(regex) = regex_rule {
+                let value = apply_replace_regex(html_str, regex);
+                return if value.is_empty() { Vec::new() } else { vec![value] };
+            }
+        }
 
         if base_rule.contains("{{") || base_rule.starts_with("https://") || base_rule.starts_with("http://") {
             let mut value = String::new();
@@ -476,6 +493,12 @@ mod tests {
         let (sel, attr) = RuleEngine::parse_css_rule("tag.div class.item tag.a@href");
         assert_eq!(sel, "div .item a");
         assert_eq!(attr.as_deref(), Some("href"));
+
+        // Legado 的 class. 简写：多个类名表示同一元素同时含这些 class。
+        let (sel, _) = RuleEngine::parse_css_rule("class.Gap_size-4s__F67Nf Gap_direction-x__RsHk8");
+        assert_eq!(sel, ".Gap_size-4s__F67Nf.Gap_direction-x__RsHk8");
+        let (sel, _) = RuleEngine::parse_css_rule("class.c_row");
+        assert_eq!(sel, ".c_row");
     }
 
     #[test]

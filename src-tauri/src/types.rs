@@ -294,7 +294,12 @@ impl BookSource {
     }
 
     pub fn get_rule_explore(&self) -> Option<&RuleSearch> {
-        self.rule_explore.as_ref().or(self.explore_rule.as_ref()).or(self.get_rule_search())
+        // Legado 在发现规则 bookList 为空时回退到搜索规则。
+        [self.rule_explore.as_ref(), self.explore_rule.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|rule| rule.book_list.as_deref().is_some_and(|list| !list.trim().is_empty()))
+            .or(self.get_rule_search())
     }
 
     pub fn get_rule_toc(&self) -> Option<&RuleToc> {

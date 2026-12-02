@@ -511,10 +511,23 @@ impl NetworkClient {
         read_html_response(req.send().await?, url, None).await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn get_script_html(&self, url: &str, headers: &HeaderMap, timeout: Duration, max_bytes: usize) -> Result<String, NetworkError> {
         let parsed = self.validate_initial_target(url)?;
         let res = self.script_client.get(parsed).headers(headers.clone()).timeout(timeout).send().await?;
         read_html_response(res, url, Some(max_bytes)).await
+    }
+
+    pub(crate) async fn script_response(&self, url: &str, body: Option<Vec<u8>>, headers: &HeaderMap, timeout: Duration, max_bytes: usize) -> Result<(u16, HeaderMap, String), NetworkError> {
+        let parsed = self.validate_initial_target(url)?;
+        let method = if body.is_some() { reqwest::Method::POST } else { reqwest::Method::GET };
+        let mut request = self.script_client.request(method, parsed).headers(headers.clone()).timeout(timeout);
+        if let Some(body) = body { request = request.body(body); }
+        let response = request.send().await?;
+        let status = response.status().as_u16();
+        let response_headers = response.headers().clone();
+        let bytes = read_response_bytes_limited(response, max_bytes).await?;
+        Ok((status, response_headers, decode_bytes(&bytes)))
     }
 
     pub(crate) async fn request_html(&self, url: &str, body: Option<Vec<u8>>, headers: &HeaderMap, timeout: Duration, max_bytes: usize) -> Result<(String, String), NetworkError> {
