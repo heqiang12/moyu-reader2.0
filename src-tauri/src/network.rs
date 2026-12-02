@@ -56,12 +56,13 @@ pub enum NetworkError {
 
 fn is_private_v4(ip: std::net::Ipv4Addr) -> bool {
     let octets = ip.octets();
+    // 198.18.0.0/15 是 RFC 2544 基准测试段，但 Clash 等本机代理的 fake-ip 默认占用该段，
+    // 直连由 TUN 接管；若按保留段拦截，开启代理后所有公开书源导入都会失败。
     ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
         || ip.is_broadcast() || ip.is_documentation() || ip.is_multicast()
         || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         || octets[0] == 0 || octets[0] >= 240
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || (octets[0] == 198 && matches!(octets[1], 18 | 19))
 }
 
 pub(crate) fn is_private_ip(ip: std::net::IpAddr) -> bool {
@@ -713,6 +714,11 @@ mod tests {
             assert!(validate_public_url(&parsed).is_err(), "应当拦截不安全地址: {bad}");
             assert!(check_public_redirect(&parsed, &http_prev).is_err(), "应当拦截不安全跳转: {bad}");
         }
+
+        // Clash 等本机代理的 fake-ip 落在 RFC 2544 段，直连由 TUN 转发，不能当作内网拦截。
+        assert!(!is_private_ip("198.18.0.212".parse().unwrap()));
+        assert!(!is_private_ip("198.19.0.1".parse().unwrap()));
+        assert!(is_private_ip("10.0.0.1".parse().unwrap()));
     }
 
     #[tokio::test]
