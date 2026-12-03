@@ -633,7 +633,13 @@ pub async fn get_source_explore_kinds(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::types::ExploreKind>, String> {
     #[cfg(not(feature = "legado-core"))]
-    { state.crawler.get_source_explore_kinds(&source_url) }
+    {
+        // 同步解析会执行书源脚本，必须离开 async worker 线程，否则脚本内 java.ajax 的 block_on 会 panic。
+        let crawler = state.crawler.clone();
+        tokio::task::spawn_blocking(move || crawler.get_source_explore_kinds(&source_url))
+            .await
+            .map_err(|e| e.to_string())?
+    }
     #[cfg(feature = "legado-core")]
     { state.crawler.get_source_explore_kinds(&source_url).await }
 }
