@@ -13,7 +13,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [features]
-default = ["legado-core"]
+# 默认使用自研 Rust 引擎；Legado 核心通过 --features legado-core 或 tauri.legado.json 启用。
+default = []
 legado-core = []
 
 [dependencies]

@@ -1,7 +1,7 @@
 # Legado 本地核心
 
 本目录从冻结的 Legado 派生源码构建，不启动 Spring/Vert.x 服务。
-**当前桌面默认构建已默认启用 `legado-core`（见 `src-tauri/Cargo.toml` 默认特性与 `src-tauri/tauri.conf.json` 构建配置）**，接入现有 Tauri IPC 和界面；失败不自动回退自研引擎。新核心的目录/正文缓存版本为 4，旧引擎为 3。切换纯 Rust 自研引擎时需区分调用方式：纯 Cargo 命令行使用 `cargo ... --no-default-features`；经 Tauri CLI 构建或启动时，Windows PowerShell 需通过 `./src-tauri/tauri.rust.json` 覆盖 `tauri.conf.json` 中的 `build.features` 并经 `npm.cmd` 传参，例如 `npm.cmd run tauri -- build --config ./src-tauri/tauri.rust.json -- --no-default-features`。
+**当前桌面默认构建使用自研 Rust 引擎；`legado-core` 为可选功能（见 `src-tauri/Cargo.toml` 默认特性与 `src-tauri/tauri.conf.json`）**，通过 `npm.cmd run tauri -- build --config ./src-tauri/tauri.legado.json` 启用，接入现有 Tauri IPC 和界面；失败不自动回退自研引擎。新核心的目录/正文缓存版本为 4，旧引擎为 3。纯 Cargo 命令行启用 Legado 使用 `cargo ... --features legado-core`。
 
 ## 执行链
 
