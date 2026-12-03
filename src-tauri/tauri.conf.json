@@ -30,6 +30,10 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "Moyu Team",
+    "copyright": "Copyright © 2026 Moyu Team",
+    "shortDescription": "轻量摸鱼小说阅读器",
+    "category": "Utility",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -38,7 +42,13 @@
       "icons/icon.ico"
     ],
     "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      },
       "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese"],
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico"
       }

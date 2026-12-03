@@ -12,6 +12,8 @@
 
 根目录旧 exe 不会自动同步最新源码改动，验证请重新构建或运行 `npm run tauri dev` / `npm run tauri build`。**当前桌面默认构建使用自研 Rust 引擎（`Cargo.toml` 默认特性为空，`tauri.conf.json` 不再追加 `legado-core`），不再打包 `src-tauri/legado/runtime/`**。需要 Legado 核心时使用 `npm.cmd run tauri -- build --config ./src-tauri/tauri.legado.json`，该配置会追加 `legado-core` 并打包 `legado/runtime/` 到资源目录 `legado/`，不依赖系统全局 Java。纯 Cargo 单测直接用 `cargo test --manifest-path src-tauri/Cargo.toml --lib`。当前引擎保留原界面与 Tauri IPC，不启动旧版 Spring/Vert.x Web 服务；r18 发现/分类已验证，r20 关闭安装路径缺陷（安装版未缓存正文、非零重启续读、双窗换源及退出/强杀清理通过），但不宣称全网所有书源均 100% 兼容。
 
+Windows 安装包用根目录 `构建安装包.bat`（等价 `pwsh -File scripts/build-release.ps1`）一键构建：先校验 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处版本一致，再执行 `npm run tauri build`，最后把 release exe 同步为根目录 `摸鱼阅读2.0.exe`。产物在 `src-tauri/target/release/bundle/nsis/MoyuReader2_<版本>_x64-setup.exe`。安装包为 currentUser 模式，装到 `%LOCALAPPDATA%\MoyuReader2`、免 UAC，内嵌 WebView2 引导器；卸载会清理程序目录、快捷方式和注册表项，保留 `%APPDATA%\com.moyu.reader2` 用户数据。
+
 - [Legado构建、能力与安全边界](src-tauri/legado/README.md)
 - [接入验收与最新接续](test-reports/legado-adoption-stage1-20261125.md)
 - [第二十轮安装版验收与内存观察](test-reports/round-20.md)
