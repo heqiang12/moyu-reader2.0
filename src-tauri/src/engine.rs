@@ -63,7 +63,12 @@ impl RuleEngine {
 
     pub fn extract_elements(html_str: &str, rule: &str) -> Vec<String> {
         if is_json_rule(html_str, rule) { return Self::extract_list(html_str, rule, None); }
+        // Legado 的目录规则以 : 开头时按正则列表处理，每项保留完整匹配和各分组。
+        if let Some(pattern) = rule.trim().strip_prefix(':').filter(|rest| !rest.is_empty()) {
+            return regex_group_elements(html_str, pattern);
+        }
         if let Some(values) = combined_rule(rule, |part| Self::extract_elements(html_str, part)) { return values; }
+        if let Some(expr) = is_xpath_rule(rule) { return Self::extract_xpath_elements(html_str, expr); }
         let document = Html::parse_document(html_str);
         select_elements(document.root_element(), rule)
             .into_iter().map(|element| element.html()).collect()
@@ -104,6 +109,14 @@ impl RuleEngine {
             }
         }
 
+        // JSON 内容里的单花括号占位也按 Legado 内嵌表达式展开，地址规则常直接写成 /x/{$.id}。
+        if base_rule.contains("{$") && !base_rule.contains("{{") && is_json_rule(html_str, base_rule) {
+            if let Some(mut value) = expand_json_embedded(html_str, base_rule) {
+                if let Some(regex) = regex_rule { value = apply_replace_regex(&value, regex); }
+                return if value.is_empty() { Vec::new() } else { vec![value] };
+            }
+        }
+
         if base_rule.contains("{{") || base_rule.starts_with("https://") || base_rule.starts_with("http://") {
             let mut value = String::new();
             let mut rest = base_rule;
@@ -134,13 +147,22 @@ impl RuleEngine {
                 values
         }) { return values; }
 
-        // 处理 JSONPath 提取
+        // 处理 JSONPath 提取；Legado 在内容是 JSON 时优先按 JSON 规则解析（包括 /books?...{$.x}）。
         if is_json_rule(html_str, base_rule) {
             let mut list = Self::extract_jsonpath(html_str, base_rule);
             if let Some(reg) = regex_rule {
                 list = list.into_iter().map(|item| apply_replace_regex(&item, reg)).collect();
             }
             return list;
+        }
+
+        if let Some(expr) = is_xpath_rule(base_rule) {
+            let mut values = Self::extract_xpath_values(html_str, expr);
+            if let Some(regex) = regex_rule {
+                values = values.into_iter().map(|s| apply_replace_regex(&s, regex))
+                    .filter(|s| !s.is_empty()).collect();
+            }
+            return values;
         }
 
         // 处理 CSS 选择器规则
@@ -201,6 +223,26 @@ impl RuleEngine {
         }
 
         results
+    }
+
+    fn extract_xpath_values(html_str: &str, expr: &str) -> Vec<String> {
+        let document = Html::parse_document(html_str);
+        let Some((nodes, values)) = xpath_run(document.root_element(), expr) else { return Vec::new(); };
+        match values {
+            Some(values) => values,
+            None => nodes.into_iter()
+                .map(|element| element.text().collect::<Vec<_>>().join(" ").trim().to_string())
+                .filter(|text| !text.is_empty()).collect(),
+        }
+    }
+
+    fn extract_xpath_elements(html_str: &str, expr: &str) -> Vec<String> {
+        let document = Html::parse_document(html_str);
+        let Some((nodes, values)) = xpath_run(document.root_element(), expr) else { return Vec::new(); };
+        match values {
+            Some(values) => values,
+            None => nodes.into_iter().map(|element| element.html()).collect(),
+        }
     }
 
     /// 提取正文内容并进行清洗（换行排版、去除多余标签）
@@ -324,6 +366,66 @@ pub(crate) fn split_top_level<'a>(rule: &'a str, separator: &str) -> Vec<&'a str
     }
     parts.push(rule[start..].trim());
     parts
+}
+
+// Legado 正则列表项用分组数组承载，$1/$2 规则由 script.rs 继续展开。
+pub(crate) const REGEX_GROUP_SEPARATOR: char = '\u{1}';
+
+fn regex_group_elements(input: &str, pattern: &str) -> Vec<String> {
+    let patterns: Vec<&str> = pattern.split("&&").map(str::trim).filter(|part| !part.is_empty()).collect();
+    let Some((last, prefix)) = patterns.split_last() else { return Vec::new(); };
+    // 多段正则：前几段只收集匹配文本并拼接，最后一段才产出分组列表。
+    let mut source = input.to_string();
+    for pattern in prefix {
+        let Ok(regex) = Regex::new(pattern) else { return Vec::new(); };
+        source = regex.find_iter(&source).map(|found| found.as_str()).collect();
+    }
+    let Ok(regex) = Regex::new(last) else { return Vec::new(); };
+    let separator = REGEX_GROUP_SEPARATOR.to_string();
+    regex.captures_iter(&source).filter_map(|captures| {
+        let groups: Vec<&str> = (0..captures.len())
+            .map(|index| captures.get(index).map(|found| found.as_str()).unwrap_or("")).collect();
+        (!groups.iter().all(|group| group.trim().is_empty())).then(|| groups.join(&separator))
+    }).collect()
+}
+
+// JSON 内容下的普通规则会把 {$.字段} 当内嵌表达式，如 /books?bookId={$.bookId}。
+fn expand_json_embedded(json: &str, rule: &str) -> Option<String> {
+    let mut output = String::new();
+    let mut rest = rule;
+    let mut replaced = false;
+    while let Some(start) = rest.find("{$") {
+        output.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = matching_brace(tail)?;
+        let expression = tail[1..end].trim();
+        let value = RuleEngine::extract_jsonpath(json, expression).into_iter().next().unwrap_or_default();
+        output.push_str(&value);
+        rest = &tail[end + 1..];
+        replaced = true;
+    }
+    if !replaced { return None; }
+    output.push_str(rest);
+    Some(output)
+}
+
+fn matching_brace(text: &str) -> Option<usize> {
+    let (mut depth, mut quote, mut escaped) = (0i32, None, false);
+    for (index, character) in text.char_indices() {
+        if escaped { escaped = false; continue; }
+        if character == '\\' { escaped = true; continue; }
+        if let Some(current) = quote { if character == current { quote = None; } continue; }
+        match character {
+            '\'' | '"' => quote = Some(character),
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 { return Some(index); }
+            }
+            _ => (),
+        }
+    }
+    None
 }
 
 fn combined_rule<T>(rule: &str, mut extract: impl FnMut(&str) -> Vec<T>) -> Option<Vec<T>> {
@@ -470,6 +572,8 @@ pub(crate) fn apply_replace_regex(text: &str, rule: &str) -> String {
     if parts.len() >= 2 {
         let pattern = parts[1];
         let replacement = if parts.len() >= 3 { parts[2] } else { "" };
+        // Legado 对空正则直接跳过，书源常以单独的 ## 结尾。
+        if pattern.is_empty() { return text.to_string(); }
         if let Ok(re) = Regex::new(pattern) {
             if parts.len() > 3 {
                 return re.find(text).map(|found| re.replace(found.as_str(), replacement).to_string()).unwrap_or_default();
@@ -480,9 +584,285 @@ pub(crate) fn apply_replace_regex(text: &str, rule: &str) -> String {
     text.to_string()
 }
 
+// Legado 的 XPath 规则子集：元素轴、属性/文本结尾、位置与常用谓词。
+// shortcut: 只覆盖书源实际用到的 XPath 1.0 子集，遇到新增轴或函数再扩展。
+fn is_xpath_rule(rule: &str) -> Option<&str> {
+    let rule = rule.trim();
+    let rule = if rule.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("@xpath:")) { rule[7..].trim() } else { rule };
+    (rule.starts_with('/') && rule.len() > 1).then_some(rule)
+}
+
+#[derive(Clone, Copy)]
+enum XPathAxis { Child, Descendant, FollowingSibling }
+
+enum XPathTest { Any, Tag(String), Text, Attr(String) }
+
+struct XPathStep { axis: XPathAxis, test: XPathTest, predicates: Vec<String> }
+
+fn xpath_run<'a>(root: ElementRef<'a>, expr: &str) -> Option<(Vec<ElementRef<'a>>, Option<Vec<String>>)> {
+    let steps = xpath_steps(expr);
+    if steps.is_empty() { return None; }
+    let mut nodes = vec![root];
+    for step in &steps {
+        match &step.test {
+            XPathTest::Text => {
+                let mut values = Vec::new();
+                for node in &nodes { values.extend(xpath_texts(*node)); }
+                return Some((Vec::new(), Some(values)));
+            }
+            XPathTest::Attr(name) => {
+                let mut values = Vec::new();
+                for node in &nodes {
+                    if let Some(value) = node.attr(name) {
+                        let value = value.trim().to_string();
+                        if !value.is_empty() { values.push(value); }
+                    }
+                }
+                return Some((Vec::new(), Some(values)));
+            }
+            _ => nodes = xpath_apply(nodes, step),
+        }
+        if nodes.len() > 50_000 { return None; }
+    }
+    Some((nodes, None))
+}
+
+fn xpath_steps(expr: &str) -> Vec<XPathStep> {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut steps = Vec::new();
+    let (mut depth, mut quote) = (0i32, None::<char>);
+    let mut start = 0usize;
+    let mut descendant = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        if let Some(current) = quote {
+            if character == current { quote = None; }
+            index += 1;
+            continue;
+        }
+        match character {
+            '\'' | '"' => quote = Some(character),
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            '/' if depth == 0 => {
+                if index > start {
+                    match xpath_step(descendant, &chars[start..index].iter().collect::<String>()) {
+                        Some(step) => steps.push(step),
+                        None => return Vec::new(),
+                    }
+                }
+                descendant = index + 1 < chars.len() && chars[index + 1] == '/';
+                index += if descendant { 2 } else { 1 };
+                start = index;
+                continue;
+            }
+            _ => (),
+        }
+        index += 1;
+    }
+    if start < chars.len() {
+        if let Some(step) = xpath_step(descendant, &chars[start..].iter().collect::<String>()) {
+            steps.push(step);
+        }
+    }
+    steps
+}
+
+fn xpath_step(descendant: bool, segment: &str) -> Option<XPathStep> {
+    let (head, predicates) = xpath_split_predicates(segment);
+    let head = head.trim();
+    if head.is_empty() { return None; }
+    let (axis_name, test) = match head.split_once("::") {
+        Some((axis, rest)) => (axis.trim(), rest.trim()),
+        None => ("", head),
+    };
+    let axis = if !axis_name.is_empty() {
+        if axis_name.eq_ignore_ascii_case("following-sibling") { XPathAxis::FollowingSibling }
+        else if axis_name.eq_ignore_ascii_case("descendant") || axis_name.eq_ignore_ascii_case("descendant-or-self") { XPathAxis::Descendant }
+        else if descendant { XPathAxis::Descendant }
+        else { XPathAxis::Child }
+    } else if descendant { XPathAxis::Descendant } else { XPathAxis::Child };
+    let test = if test == "*" { XPathTest::Any }
+        else if test.eq_ignore_ascii_case("text()") { XPathTest::Text }
+        else if let Some(attr) = test.strip_prefix('@') { XPathTest::Attr(attr.to_string()) }
+        else { XPathTest::Tag(test.to_string()) };
+    Some(XPathStep { axis, test, predicates })
+}
+
+fn xpath_split_predicates(segment: &str) -> (String, Vec<String>) {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut head = String::new();
+    let mut predicates = Vec::new();
+    let (mut depth, mut quote) = (0i32, None::<char>);
+    let mut found = false;
+    let mut start = 0usize;
+    for (index, character) in chars.iter().enumerate() {
+        if let Some(current) = quote {
+            if *character == current { quote = None; }
+            continue;
+        }
+        match character {
+            '\'' | '"' => quote = Some(*character),
+            '[' => {
+                if depth == 0 { head = chars[..index].iter().collect(); found = true; start = index + 1; }
+                depth += 1;
+            }
+            ']' => {
+                depth -= 1;
+                if depth == 0 { predicates.push(chars[start..index].iter().collect()); }
+            }
+            _ => (),
+        }
+    }
+    if !found { head = segment.to_string(); }
+    (head.trim().to_string(), predicates)
+}
+
+fn xpath_apply<'a>(nodes: Vec<ElementRef<'a>>, step: &XPathStep) -> Vec<ElementRef<'a>> {
+    let mut output = Vec::new();
+    for node in nodes {
+        let groups = match step.axis {
+            XPathAxis::Child => vec![node.child_elements().collect()],
+            XPathAxis::Descendant => xpath_descendant_groups(node),
+            XPathAxis::FollowingSibling => vec![xpath_following_siblings(node)],
+        };
+        for group in groups {
+            let matched: Vec<_> = group.into_iter().filter(|element| xpath_test_matches(element, &step.test)).collect();
+            let size = matched.len();
+            for (index, element) in matched.into_iter().enumerate() {
+                if step.predicates.iter().all(|predicate| xpath_predicate(&element, predicate, index + 1, size)) {
+                    output.push(element);
+                }
+            }
+        }
+    }
+    output
+}
+
+fn xpath_descendant_groups<'a>(root: ElementRef<'a>) -> Vec<Vec<ElementRef<'a>>> {
+    let mut groups = Vec::new();
+    fn walk<'a>(element: ElementRef<'a>, groups: &mut Vec<Vec<ElementRef<'a>>>) {
+        let children: Vec<_> = element.child_elements().collect();
+        if children.is_empty() { return; }
+        groups.push(children.clone());
+        for child in children { walk(child, groups); }
+    }
+    walk(root, &mut groups);
+    groups
+}
+
+fn xpath_following_siblings<'a>(element: ElementRef<'a>) -> Vec<ElementRef<'a>> {
+    let mut siblings = Vec::new();
+    let mut node = *element;
+    while let Some(next) = node.next_sibling() {
+        if let Some(found) = ElementRef::wrap(next) { siblings.push(found); }
+        node = next;
+    }
+    siblings
+}
+
+fn xpath_test_matches(element: &ElementRef, test: &XPathTest) -> bool {
+    match test {
+        XPathTest::Any => true,
+        XPathTest::Tag(tag) => element.value().name().eq_ignore_ascii_case(tag),
+        _ => true,
+    }
+}
+
+fn xpath_texts<'a>(element: ElementRef<'a>) -> Vec<String> {
+    element.children().filter_map(|node| node.value().as_text())
+        .map(|text| text.trim().to_string()).filter(|text| !text.is_empty()).collect()
+}
+
+fn xpath_predicate(element: &ElementRef, predicate: &str, position: usize, size: usize) -> bool {
+    let predicate = predicate.trim();
+    if predicate.is_empty() { return true; }
+    if predicate.contains(" and ") {
+        return predicate.split(" and ").all(|part| xpath_predicate(element, part, position, size));
+    }
+    if let Some(inner) = predicate.strip_prefix("not(").and_then(|rest| rest.strip_suffix(')')) {
+        return !xpath_predicate(element, inner, position, size);
+    }
+    let expanded = predicate.replace("last()", &size.to_string()).replace("position()", &position.to_string());
+    if let Some(args) = expanded.strip_prefix("contains(").and_then(|rest| rest.strip_suffix(')')) {
+        if let Some((source, needle)) = args.split_once(',') {
+            let source = source.trim();
+            let value = if source == "text()" { element.text().collect::<String>() }
+                else if let Some(attr) = source.strip_prefix('@') { element.attr(attr).unwrap_or("").to_string() }
+                else { String::new() };
+            return value.contains(needle.trim().trim_matches(['\'', '"']));
+        }
+    }
+    if let Some(rest) = expanded.strip_prefix("text()") {
+        let expected = rest.trim().trim_start_matches('=').trim().trim_matches(['\'', '"']);
+        return element.text().collect::<String>().trim() == expected;
+    }
+    if let Some(rest) = expanded.strip_prefix('@') {
+        let (name, expected) = match rest.split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value.trim().trim_matches(['\'', '"']))),
+            None => (rest.trim(), None),
+        };
+        return match (element.attr(name), expected) {
+            (Some(actual), Some(expected)) => actual.trim() == expected,
+            (Some(_), None) => true,
+            _ => false,
+        };
+    }
+    match xpath_number_compare(&expanded) {
+        Some(result) => result,
+        None => expanded.parse::<usize>().is_ok_and(|index| index == position),
+    }
+}
+
+fn xpath_number_compare(expr: &str) -> Option<bool> {
+    for operator in [">=", "<=", "!=", ">", "<", "="] {
+        if let Some((left, right)) = expr.split_once(operator) {
+            let left = xpath_number(left)?;
+            let right = xpath_number(right)?;
+            return Some(match operator {
+                ">=" => left >= right, "<=" => left <= right, "!=" => left != right,
+                ">" => left > right, "<" => left < right, _ => left == right,
+            });
+        }
+    }
+    None
+}
+
+fn xpath_number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if let Ok(value) = text.parse::<f64>() { return Some(value); }
+    if let Some((left, right)) = text.split_once('-') {
+        return Some(xpath_number(left)? - xpath_number(right)?);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_xpath_subset_covers_book_source_rules() {
+        let html = r#"<html><body>
+          <div class="hot_sale"><h1 class="title">书名</h1></div>
+          <div id="chapterlist"><p>目录头</p><p><a href="/1.html">第一章</a></p><p><a href="/2.html">第二章</a></p><p>尾</p></div>
+          <div id="nr_body"><p>第一段</p><p>第二段</p><p>尾</p></div>
+          <h2><a href="/toc/">目录</a></h2>
+          <span>上一页</span><a href="/next">下一页</a>
+          <meta property="og:title" content="X">
+        </body></html>"#;
+        assert_eq!(RuleEngine::extract_list(html, "//h1[@class='title']/text()", None), vec!["书名"]);
+        let plain = "<ul><li>第一章</li><li>第二章</li></ul>";
+        assert_eq!(RuleEngine::extract_list(plain, "@XPath://li/text()", None), vec!["第一章", "第二章"]);
+        assert_eq!(RuleEngine::extract_list(html, "//*[@property='og:title']/@content", None), vec!["X"]);
+        assert_eq!(RuleEngine::extract_list(html, "//div[@id='chapterlist']/p[position() >= 2 and position() < last()]/a/@href", None),
+            vec!["/1.html", "/2.html"]);
+        assert_eq!(RuleEngine::extract_list(html, "//span/following-sibling::a/@href", None), vec!["/next"]);
+        let chapters = RuleEngine::extract_elements(html, "//div[@id='chapterlist']/p[position() >= 2 and position() < last()]");
+        assert_eq!(chapters.len(), 2);
+        assert!(chapters[0].contains("第一章"));
+    }
 
     #[test]
     fn test_css_rule_parsing() {
@@ -622,8 +1002,23 @@ mod tests {
         assert_eq!(apply_replace_regex("ab12cd34", "##(\\d+)##N$1###"), "N12");
         assert_eq!(apply_replace_regex("ab12cd34", "##(\\d+)##N$1"), "abN12cdN34");
         assert_eq!(apply_replace_regex("abc", "##\\d+##x###"), "");
+        // Legado 把空替换正则当作不替换，不能把全文清空。
+        assert_eq!(apply_replace_regex("abc", "##"), "abc");
         assert_eq!(split_rule_regex("a[data-key='##literal']@text##replace"), ("a[data-key='##literal']@text", Some("##replace")));
         assert_eq!(split_rule_regex("{{({nested:{x:'##literal'}}).nested.x}}##replace"), ("{{({nested:{x:'##literal'}}).nested.x}}", Some("##replace")));
+    }
+
+    #[test]
+    fn test_json_embedded_and_regex_chapter_rules() {
+        let json = r#"{"books":[{"id":42,"name":"三体"}]}"#;
+        assert_eq!(
+            RuleEngine::extract_single(json, "/books?bookId={$.books[0].id}", Some("https://s.test")).as_deref(),
+            Some("/books?bookId=42")
+        );
+        let html = r#"<dl>正文卷</dl><a href="/1.html">第一章</a><a href="/2.html">第二章</a>"#;
+        let items = RuleEngine::extract_elements(html, r#":href="([^"]+)">([^<]+)"#);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].split(REGEX_GROUP_SEPARATOR).collect::<Vec<_>>(), vec![r#"href="/1.html">第一章"#, "/1.html", "第一章"]);
     }
 
     #[test]

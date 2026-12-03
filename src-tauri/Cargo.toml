@@ -40,6 +40,10 @@ rquickjs = "0.14"
 base64 = "0.22"
 md-5 = "0.10"
 ring = "0.17"
+aes = "0.8"
+des = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+rsa = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

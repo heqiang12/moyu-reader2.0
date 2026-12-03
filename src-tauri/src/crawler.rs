@@ -421,11 +421,13 @@ fn parse_toc_page(html: &str, source: &BookSource, book: &SearchBook, rules: &mu
         let volume = rules.single(&item, toc.extra.get("isVolume").and_then(serde_json::Value::as_str).unwrap_or(""))?
             .is_some_and(|s| s == "true" || s == "1");
         // 当前阅读界面只接收可读章节，卷名不伪造正文地址。
-        if title.trim().is_empty() || volume { continue; }
-        if raw.trim().is_empty() {
-            return Err(format!("章节“{title}”没有地址，请检查chapterUrl规则"));
-        }
-        let url = crate::engine::resolve_url(Some(rules.base_url), &raw);
+        if title.trim().is_empty() { continue; }
+        let url = if raw.trim().is_empty() {
+            // Legado: 卷名用标题占位，普通章节回退到目录页地址，避免整条目录失败。
+            if volume { format!("{title}{}", rules.chapter_index) } else { rules.base_url.to_string() }
+        } else {
+            crate::engine::resolve_url(Some(rules.base_url), &raw)
+        };
         let variables = rules.chapter_variables.as_ref().unwrap().lock().unwrap().clone();
         chapters.push(BookChapter { url, title: title.clone(), index: 0, book_url: book.book_url.clone(),
             is_volume: Some(volume), base_url: Some(rules.base_url.to_string()), variables });
@@ -832,7 +834,7 @@ impl Crawler {
         if reverse { chapters.reverse(); }
         for (index, chapter) in chapters.iter_mut().enumerate() { chapter.index = index as i32; }
         if chapters.is_empty() || !chapters.iter().any(|c| c.is_volume != Some(true)) {
-            return Err("目录不含可读正文章节，未覆盖原缓存".into());
+            return Err("目录不含可读章节，未覆盖原缓存".into());
         }
         let contexts = vec![
             (
@@ -964,10 +966,14 @@ impl Crawler {
                 rules.request_headers = Some(page_headers);
                 rules.limit_deadline(deadline);
                 let content = rules.content(&html, &page_rule, None)?;
-                if content.trim().is_empty() { return Err("正文提取结果为空，未缓存不完整结果".to_string()); }
                 let next = match next_rule.as_deref().filter(|s| get_next && !s.trim().is_empty()) { Some(rule) => rules.urls(&html, rule)?, None => Vec::new() };
                 Ok::<_, String>((content, next))
             }).await.map_err(|e| format!("解析正文失败: {e}"))??;
+            // 与 Legado 一致：分页链末尾的空页直接结束，不能因此丢掉已抓到的正文。
+            if content.trim().is_empty() {
+                if parts.is_empty() { return Err("正文提取结果为空，未缓存不完整结果".to_string()); }
+                break;
+            }
             total_bytes += content.len();
             if total_bytes > MAX_PAGE_BYTES { return Err("整章正文超过2MB安全限制，未缓存不完整结果".into()); }
             parts.push(content);
@@ -1500,7 +1506,7 @@ mod tests {
 
     #[test]
     fn test_json_search_array_node_and_plain_relative_book_url() {
-        // shortcut: Legado 源常见的 {$.x} 单花括号占位不做展开，与 Legado 一致。
+        // JSON 内容里的 {$.x} 按 Legado 作为内嵌表达式展开为书籍地址。
         let html = r#"{"status":"1","searchResult":{"count":"1","data":[{"bookId":"7304","bookName":"斗罗大陆之龙王穿越"}]}}"#;
         let source = BookSource {
             book_source_url: "https://hareading.com".to_string(),
@@ -1518,7 +1524,7 @@ mod tests {
         let books = parse_books_from_html(html, &rule, &source, &mut rules, &Database::new_in_memory().unwrap()).unwrap();
         assert_eq!(books.len(), 1);
         assert_eq!(books[0].name, "斗罗大陆之龙王穿越");
-        assert_eq!(books[0].book_url, "https://hareading.com");
+        assert_eq!(books[0].book_url, "https://hareading.com/books?bookId=7304");
     }
 
     #[tokio::test]
@@ -1784,7 +1790,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_later_page_http_and_empty_content_failures_do_not_cache_and_can_retry() {
+    async fn test_later_page_http_failure_does_not_cache_and_empty_page_keeps_partial_content() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let state = Arc::new(AtomicUsize::new(0));
         let control = state.clone();
@@ -1812,15 +1818,21 @@ mod tests {
         assert!(db.get_cached_chapter_list(&book).unwrap().is_none());
         state.store(1, Ordering::Relaxed);
         let chapters = crawler.get_chapter_list(&book, Some(&server.origin)).await.unwrap();
-        for (state_value, error) in [(1, "500"), (2, "为空")] {
-            state.store(state_value, Ordering::Relaxed);
-            assert!(crawler.get_chapter_content(&book, &chapters[0].url, 0, Some(&server.origin)).await.unwrap_err().contains(error));
-            assert!(db.get_cached_chapter_content(&book, 0).unwrap().is_none());
-        }
+        assert!(crawler.get_chapter_content(&book, &chapters[0].url, 0, Some(&server.origin)).await.unwrap_err().contains("500"));
+        assert!(db.get_cached_chapter_content(&book, 0).unwrap().is_none());
+        // 与 Legado 一致：后续页为空只结束分页，保留已抓到的第一页。
+        state.store(2, Ordering::Relaxed);
+        let partial = crawler.get_chapter_content(&book, &chapters[0].url, 0, Some(&server.origin)).await.unwrap();
+        assert_eq!(partial.matches("第一段").count(), 1);
+        assert!(!partial.contains("第二段"));
+        assert_eq!(db.get_cached_chapter_content(&book, 0).unwrap().as_deref(), Some(partial.as_str()));
+        // 新库重跑，验证完整分页仍能取到两页。
+        let db2 = Database::new_in_memory().unwrap();
+        db2.save_book_source(&source).unwrap();
+        let crawler2 = Crawler::new(NetworkClient::new().unwrap(), db2);
         state.store(3, Ordering::Relaxed);
-        let content = crawler.get_chapter_content(&book, &chapters[0].url, 0, Some(&server.origin)).await.unwrap();
+        let content = crawler2.get_chapter_content(&book, &chapters[0].url, 0, Some(&server.origin)).await.unwrap();
         assert!(content.contains("第一段") && content.contains("第二段"));
-        assert_eq!(db.get_cached_chapter_content(&book, 0).unwrap().as_deref(), Some(content.as_str()));
     }
 
     #[tokio::test]

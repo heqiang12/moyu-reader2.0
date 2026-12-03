@@ -66,11 +66,13 @@ impl<'a> SourceRules<'a> {
     }
 
     fn eval(&self, code: &str, input: Value, document: &str, allow_ajax: bool) -> Result<Value, String> {
-        let input = input.to_string();
+        let is_string = matches!(input, Value::String(_));
+        let input = match input { Value::String(text) => text, other => other.to_string() };
         if code.len() > 128 * 1024 || input.len() > MAX_BYTES || document.len() > MAX_BYTES {
             return Err("书源脚本或输入超过安全大小限制".into());
         }
-        let remaining = CPU_LIMIT.saturating_sub(self.cpu_used.get());
+        // 每个脚本单独限时；累计时间由书源整体 deadline 约束，否则上千章节的逐条脚本会被误杀。
+        let remaining = CPU_LIMIT;
         if remaining.is_zero() || Instant::now() >= self.deadline {
             return Err("书源JavaScript执行超过时间限制".into());
         }
@@ -88,9 +90,24 @@ impl<'a> SourceRules<'a> {
         let output = context.with(|ctx| {
             let execute = || -> rquickjs::Result<String> {
                 let globals = ctx.globals();
-                globals.set("result", ctx.json_parse(input)?)?;
+                if is_string {
+                    globals.set("result", input.as_str())?;
+                } else {
+                    globals.set("result", ctx.json_parse(input.as_str())?)?;
+                }
+                // JSON 对象条目在 Legado 里是 NativeObject：脚本用 result.字段 取值，同时仍能当字符串用。
+                if code.contains("result.") {
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&input) {
+                        let wrapper = ctx.eval::<Object, _>("new String(result)")?;
+                        for (key, value) in map {
+                            wrapper.set(key.as_str(), ctx.json_parse(value.to_string())?)?;
+                        }
+                        globals.set("result", wrapper)?;
+                    }
+                }
                 globals.set("src", document)?;
-                globals.set("baseUrl", self.base_url)?;
+                // Legado 内容阶段把章节原始地址（含 ,{请求选项}）作为脚本 baseUrl。
+                globals.set("baseUrl", if self.chapter_url.is_empty() { self.base_url } else { self.chapter_url })?;
                 globals.set("key", self.key)?;
                 globals.set("page", self.page)?;
                 globals.set("title", self.chapter_title.as_str())?;
@@ -146,14 +163,15 @@ impl<'a> SourceRules<'a> {
                 let java = Object::new(ctx.clone())?;
                 attach_variables(&java, &ctx, self.chapter_variables.clone().unwrap_or_else(|| self.variables.clone()),
                     self.chapter_variables.as_ref().map(|_| self.variables.clone()))?;
+                let current_html = Arc::new(Mutex::new(document.to_string()));
                 for (method, list) in [("getString", false), ("getStringList", true)] {
-                    let html = document.to_string();
+                    let html = current_html.clone();
                     let base = self.base_url.to_string();
                     java.set(method, Function::new(ctx.clone(), move |ctx: Ctx<'_>, rule: String, content: Opt<Coerced<String>>, is_url: Opt<bool>| {
                         static_rule_only(&rule).map_err(|e| Exception::throw_message(&ctx, &e))?;
-                        let content = content.0.map(|s| s.0).unwrap_or_else(|| html.clone());
+                        let content = content.0.map(|s| s.0).unwrap_or_else(|| html.lock().unwrap().clone());
                         if content.len() > MAX_BYTES { return Err(Exception::throw_range(&ctx, "java提取输入超过安全大小限制")); }
-                        let mut values = RuleEngine::extract_list(&content, &rule, Some(&base));
+                        let mut values = RuleEngine::extract_list(&content, &rule, None);
                         if is_url.0 == Some(true) { values = values.into_iter().map(|v| crate::engine::resolve_url(Some(&base), &v)).collect(); }
                         if values.iter().map(String::len).sum::<usize>() > MAX_BYTES {
                             return Err(Exception::throw_range(&ctx, "java提取输出超过安全大小限制"));
@@ -162,9 +180,18 @@ impl<'a> SourceRules<'a> {
                         Ok(json.to_string())
                     })?)?;
                 }
-                let html = document.to_string();
+                java.set("setContent", Function::new(ctx.clone(), {
+                    let html = current_html.clone();
+                    move |ctx: Ctx<'_>, content: Coerced<String>| {
+                        if content.0.len() > MAX_BYTES { return Err(Exception::throw_range(&ctx, "java.setContent输入超过安全大小限制")); }
+                        *html.lock().unwrap() = content.0;
+                        Ok(())
+                    }
+                })?)?;
+                let html = current_html.clone();
                 java.set("getElements", Function::new(ctx.clone(), move |ctx: Ctx<'_>, rule: String| {
                     static_rule_only(&rule).map_err(|e| Exception::throw_message(&ctx, &e))?;
+                    let html = html.lock().unwrap().clone();
                     RuleEngine::extract_script_elements(&html, &rule, MAX_BYTES).map_err(|e| Exception::throw_message(&ctx, &e))
                 })?)?;
                 java.set("_elementQuery", Function::new(ctx.clone(), |ctx: Ctx<'_>, html: Coerced<String>, rule: String, elements: bool| {
@@ -187,6 +214,50 @@ impl<'a> SourceRules<'a> {
                 java.set("base64Encode", Function::new(ctx.clone(), |ctx: Ctx<'_>, text: Coerced<String>, flags: Opt<i32>| {
                     if text.0.len() > MAX_BYTES * 3 / 4 { return Err(Exception::throw_range(&ctx, "Base64输入超过安全大小限制")); }
                     Ok(base64_engine(flags.0.unwrap_or(2)).encode(text.0))
+                })?)?;
+                // 返回 latin1 字符串表示字节数组，供 JavaImporter 脚本切片后再解密。
+                java.set("base64DecodeToByteArray", Function::new(ctx.clone(), |ctx: Ctx<'_>, text: Coerced<String>, flags: Opt<i32>| {
+                    if text.0.len() > MAX_BYTES { return Err(Exception::throw_range(&ctx, "Base64输入超过安全大小限制")); }
+                    let text: String = text.0.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                    let bytes = base64_engine(flags.0.unwrap_or(2)).decode(text)
+                        .map_err(|e| Exception::throw_message(&ctx, &format!("Base64解码失败: {e}")))?;
+                    Ok(bytes_to_latin1(&bytes))
+                })?)?;
+                java.set("_decryptCipher", Function::new(ctx.clone(), |ctx: Ctx<'_>, algorithm: String, key: Coerced<String>, iv: Coerced<String>, data: Coerced<String>| {
+                    if data.0.len() > MAX_BYTES { return Err(Exception::throw_range(&ctx, "Cipher输入超过安全大小限制")); }
+                    decrypt_cipher(&algorithm, &latin1_to_bytes(&key.0), &latin1_to_bytes(&iv.0), &latin1_to_bytes(&data.0))
+                        .map_err(|e| Exception::throw_message(&ctx, &e))
+                })?)?;
+                // createSymmetricCrypto 的 decryptStr 按 hutool 语义把入参当 Base64。
+                java.set("_decryptCipherBase64", Function::new(ctx.clone(), |ctx: Ctx<'_>, algorithm: String, key: Coerced<String>, iv: Coerced<String>, data: Coerced<String>| {
+                    if data.0.len() > MAX_BYTES { return Err(Exception::throw_range(&ctx, "Cipher输入超过安全大小限制")); }
+                    decrypt_cipher_base64(&algorithm, key.0.as_bytes(), iv.0.as_bytes(), &data.0)
+                        .map_err(|e| Exception::throw_message(&ctx, &e))
+                })?)?;
+                java.set("_toBytes", Function::new(ctx.clone(), |text: Coerced<String>| bytes_to_latin1(text.0.as_bytes())))?;
+                java.set("_bytesToText", Function::new(ctx.clone(), |text: Coerced<String>| String::from_utf8_lossy(&latin1_to_bytes(&text.0)).into_owned()))?;
+                java.set("_rsaPublicDecrypt", Function::new(ctx.clone(), |ctx: Ctx<'_>, key: Coerced<String>, data: Coerced<String>| {
+                    if data.0.len() > MAX_BYTES { return Err(Exception::throw_range(&ctx, "RSA输入超过安全大小限制")); }
+                    rsa_public_decrypt(&latin1_to_bytes(&key.0), &latin1_to_bytes(&data.0))
+                        .map_err(|e| Exception::throw_message(&ctx, &e))
+                })?)?;
+                java.set("_signSha256", Function::new(ctx.clone(), |ctx: Ctx<'_>, key: Coerced<String>, data: Coerced<String>| {
+                    if data.0.len() > MAX_BYTES { return Err(Exception::throw_range(&ctx, "RSA输入超过安全大小限制")); }
+                    rsa_sign_sha256(&latin1_to_bytes(&key.0), &latin1_to_bytes(&data.0))
+                        .map(|signature| bytes_to_latin1(&signature)).map_err(|e| Exception::throw_message(&ctx, &e))
+                })?)?;
+                // Legado 的 startBrowser 只打开外部浏览器，桌面端保持脚本可执行即可。
+                java.set("startBrowser", Function::new(ctx.clone(), |_url: Coerced<String>, _title: Opt<Coerced<String>>| {}))?;
+                // Legado 的 Java 扩展：AES Base64 解码为字符串，key/iv 按 UTF-8 原样使用。
+                java.set("aesBase64DecodeToString", Function::new(ctx.clone(), |ctx: Ctx<'_>, data: Coerced<String>, key: Coerced<String>, transformation: String, iv: Coerced<String>| {
+                    if data.0.len() > MAX_BYTES || key.0.len() > 4096 || iv.0.len() > 4096 {
+                        return Err(Exception::throw_range(&ctx, "AES输入超过安全大小限制"));
+                    }
+                    let text: String = data.0.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                    let bytes = base64_engine(2).decode(text)
+                        .map_err(|e| Exception::throw_message(&ctx, &format!("AES Base64解码失败: {e}")))?;
+                    decrypt_cipher(&transformation, key.0.as_bytes(), iv.0.as_bytes(), &bytes)
+                        .map_err(|e| Exception::throw_message(&ctx, &e))
                 })?)?;
                 java.set("md5Encode", Function::new(ctx.clone(), |ctx: Ctx<'_>, text: Coerced<String>| {
                     if text.0.len() > MAX_BYTES { return Err(Exception::throw_range(&ctx, "MD5输入超过安全大小限制")); }
@@ -289,8 +360,12 @@ impl<'a> SourceRules<'a> {
                             let (bytes, _, invalid) = encoding.encode(&text);
                             if invalid { return Err(format!("书源脚本ajax内容不能按 {charset} 编码")); }
                             if !headers.contains_key(reqwest::header::CONTENT_TYPE) {
+                                // Legado 对 JSON body 默认 postJson，其余按表单发送。
+                                let content_type = if text.trim_start().starts_with('{') || text.trim_start().starts_with('[') {
+                                    "application/json; charset=utf-8".to_string()
+                                } else { format!("application/x-www-form-urlencoded; charset={charset}") };
                                 headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_str(
-                                    &format!("application/x-www-form-urlencoded; charset={charset}")).map_err(|e| e.to_string())?);
+                                    &content_type).map_err(|e| e.to_string())?);
                             }
                             Some(bytes.into_owned())
                         } else { None };
@@ -361,13 +436,18 @@ impl<'a> SourceRules<'a> {
                     (function(java) {
                         const query=java._elementQuery;
                         const elements=java.getElements;
+                        // Java byte[] 在脚本里用 latin1 字符串表示，数组形式先转成同值字符串。
+                        const toLatin1=value=>Array.isArray(value)?value.map(v=>String.fromCharCode(v&255)).join(''):String(value);
                         function list(items) {
                             Object.defineProperties(items, {size:{value:()=>items.length},toArray:{value:()=>items.slice()},
                                 get:{value:index=>items[index]},first:{value:()=>items[0]},last:{value:()=>items[items.length-1]},
                                 attr:{value:name=>items[0]&&items[0].attr?items[0].attr(name):''},
                                 text:{value:()=>items.map(item=>item&&item.text?item.text():String(item??'')).join(' ')},
                                 html:{value:()=>items.map(item=>item&&item.html?item.html():String(item??'')).join('\n')},
-                                val:{value:()=>items[0]&&items[0].attr?items[0].attr('value')||'':''}});
+                                val:{value:()=>items[0]&&items[0].attr?items[0].attr('value')||'':''},
+                                select:{value:rule=>list(items.flatMap(item=>item&&item.select?item.select(rule):[]))},
+                                eachText:{value:()=>list(items.map(item=>item&&item.text?item.text():String(item??'')))},
+                                remove:{value:()=>items}});
                             return items;
                         }
                         function element(html) {
@@ -379,11 +459,14 @@ impl<'a> SourceRules<'a> {
                                 text:()=>query(html,'@text',false).join('\n'),
                                 ownText:()=>query(html,'@ownText',false).join('\n'),
                                 html:()=>query(html,'@innerHtml',false).join('\n'),
-                                select:rule=>list(query(html,String(rule),true).map(element))
+                                select:rule=>list(query(html,String(rule),true).map(element)),
+                                remove:function(){ return this; },
+                                append:function(){ return this; },
+                                prepend:function(){ return this; }
                             });
                         }
                         java.getElements=rule=>list(elements(String(rule)).map(element));
-                        java.getElement=rule=>java.getElements(rule)[0] ?? null;
+                        java.getElement=rule=>java.getElements(rule);
                         const string=java.getString, strings=java.getStringList;
                         java.getString=(...args)=>JSON.parse(string(...args));
                         java.getStringList=(...args)=>list(JSON.parse(strings(...args)));
@@ -393,9 +476,12 @@ impl<'a> SourceRules<'a> {
                             object.putVariable=object.put;
                             object.getVariable=object.get;
                         }
+                        book.setReverseToc=value=>{ book.reverseToc=!!value; return book; };
+                        book.setType=value=>{ book.type=value; return book; };
                         if (Array.isArray(result)) result=list(result.map(item=>typeof item==='string' && item.trim().startsWith('<')?element(item):item));
                         // Legado 的 org.jsoup 兼容层：书源常用 Jsoup.parse(...).select(...) 取元素。
                         class Elements extends Array {
+                            add(item){ this.push(item); return true; }
                             addAll(items){ for(const item of items||[]) this.push(item); }
                             size(){ return this.length; }
                             get(index){ return this[index]; }
@@ -407,10 +493,21 @@ impl<'a> SourceRules<'a> {
                             text(){ return this.map(item=>item && item.text ? item.text() : String(item ?? '')).join(' '); }
                             html(){ return this.map(item=>item && item.html ? item.html() : String(item ?? '')).join('\n'); }
                             val(){ return this[0] && this[0].attr ? (this[0].attr('value') || '') : ''; }
+                            select(rule){ const out=new Elements(); for(const item of this){ if(item&&item.select) for(const found of item.select(rule)) out.push(found); } return out; }
+                            eachText(){ return this.map(item=>item && item.text ? item.text() : String(item ?? '')); }
+                            remove(){ return this; }
+                        }
+                        // 旧书源会 new org.jsoup.nodes.Element('a') 再拼装内容，保留最小可写实现。
+                        class Element {
+                            constructor(tag){ this.tag=String(tag||'div'); this.attrs={}; this.content=''; }
+                            attr(name,value){ if(value===undefined) return this.attrs[name]??''; this.attrs[name]=String(value); return this; }
+                            text(value){ if(value===undefined) return this.content; this.content=String(value); return this; }
+                            toString(){ return '<'+this.tag+Object.keys(this.attrs).map(key=>` ${key}="${this.attrs[key]}"`).join('')+'>'+this.content+'</'+this.tag+'>'; }
                         }
                         const Jsoup={ parse:html=>element(String(html)), parseBodyFragment:html=>element(String(html)) };
-                        globalThis.org={ jsoup:{ Jsoup, select:{ Elements }, nodes:{ Element: function(){} } } };
+                        globalThis.org={ jsoup:{ Jsoup, select:{ Elements }, nodes:{ Element } } };
                         // Legado 脚本常用 Packages.java.util.ArrayList 收集结果；用可 new 的函数返回数组最稳。
+                        const emptyPackage=new Proxy(function(){},{get:()=>emptyPackage,construct:()=>({})});
                         globalThis.Packages={ java:{ util:{ ArrayList: function(){
                             const list=[];
                             list.add=value=>{ list.push(value); return true; };
@@ -418,7 +515,7 @@ impl<'a> SourceRules<'a> {
                             list.get=index=>list[index];
                             list.clear=()=>{ list.length=0; };
                             return list;
-                        } } } };
+                        } }, lang:emptyPackage, io:emptyPackage, security:emptyPackage }, javax:emptyPackage, android:emptyPackage };
                         // response 兼容层：java.get/java.connect 在 Legado 返回带 body/header 的响应对象。
                         const response=json=>{
                             const r=JSON.parse(json);
@@ -434,6 +531,62 @@ impl<'a> SourceRules<'a> {
                         java.get=(key,headers)=>headers!==undefined||/^https?:\/\//i.test(String(key))
                             ? httpGet(key,headers)
                             : (key==='bookName'?book.name:key==='title'?title:variableGet(key));
+                        // JavaImporter：书源常用它引入 javax.crypto 做 AES/DES-CBC 解密。
+                        function JavaImporter(){
+                            if(!(this instanceof JavaImporter)) return new JavaImporter();
+                            const importer=this;
+                            importer.importPackage=function(){
+                                importer.Base64={ getDecoder:()=>({decode:text=>java.base64DecodeToByteArray(String(text))}),
+                                    decode:(text,flags)=>java.base64DecodeToByteArray(String(text),flags) };
+                                importer.Arrays={ copyOfRange:(data,start,end)=>String(data).slice(start,end) };
+                                importer.SecretKeySpec=function(key,algorithm){ return {key:String(key),algorithm:String(algorithm)}; };
+                                importer.IvParameterSpec=function(iv){ return {iv:String(iv)}; };
+                                importer.Cipher={ getInstance:algorithm=>({
+                                    init(mode,key,iv){ this.key=key; this.iv=iv; },
+                                    doFinal(data){
+                                        const key=this.key&&this.key.key!==undefined?this.key.key:this.key;
+                                        const iv=this.iv&&this.iv.iv!==undefined?this.iv.iv:(this.iv||'');
+                                        return java._decryptCipher(String(algorithm),String(key),String(iv),String(data));
+                                    }
+                                }) };
+                                importer.PKCS8EncodedKeySpec=function(data){ this.bytes=toLatin1(data); };
+                                importer.X509EncodedKeySpec=function(data){ this.bytes=toLatin1(data); };
+                                importer.KeyFactory={ getInstance:()=>({
+                                    generatePrivate:spec=>({pkcs8:spec.bytes}),
+                                    generatePublic:spec=>({x509:spec.bytes})
+                                }) };
+                                importer.Signature={ getInstance:()=>({
+                                    initSign(key){ this.key=key; this.data=''; },
+                                    initVerify(key){ this.key=key; this.data=''; },
+                                    update(data){ this.data+=toLatin1(data); },
+                                    sign(){ return Array.from(java._signSha256(this.key.pkcs8,this.data),c=>c.charCodeAt(0)>127?c.charCodeAt(0)-256:c.charCodeAt(0)); }
+                                }) };
+                            };
+                        }
+                        globalThis.JavaImporter=JavaImporter;
+                        // hutool 的 createSymmetricCrypto/createAsymmetricCrypto 常用接口。
+                        java.createSymmetricCrypto=(transformation,key,iv)=>({
+                            decryptStr:data=>java._decryptCipherBase64(String(transformation),String(key),String(iv),String(data))
+                        });
+                        java.createAsymmetricCrypto=algorithm=>({
+                            setPublicKey(key){ this.key=toLatin1(key); return this; },
+                            setPrivateKey(key){ this.key=toLatin1(key); return this; },
+                            decryptStr(data){ return java._rsaPublicDecrypt(this.key,toLatin1(data)); }
+                        });
+                        if(!String.prototype.getBytes) String.prototype.getBytes=function(){ return java._toBytes(String(this)); };
+                        // Java 的 new String(byte[]) 按字节解码；脚本里的数组也要按这个语义拼接。
+                        const NativeString=String;
+                        globalThis.String=new Proxy(NativeString,{construct(target,args,newTarget){
+                            if(args.length===0) return Reflect.construct(target,args,newTarget);
+                            if(Array.isArray(args[0])){
+                                // Java 的 new String(byte[])：元素可能是字节或单字符，按字节拼接后解码。
+                                if(args[0].every(value=>typeof value==='number'||typeof value==='string')) {
+                                    return new target(java._bytesToText(toLatin1(args[0].map(value=>typeof value==='number'?value:String(value).charCodeAt(0)))));
+                                }
+                                return new target(args[0].join(''));
+                            }
+                            return Reflect.construct(target,args,newTarget);
+                        }});
                         delete java._elementQuery;
                         Object.freeze(source);
                     })(java);
@@ -536,6 +689,29 @@ impl<'a> SourceRules<'a> {
         let rule = self.prepare_put_rules(input, rule)?;
         let rule = rule.trim();
         if rule.is_empty() { return Ok(Vec::new()); }
+        // 脚本返回的 JSON 对象条目按 Legado 的 NativeObject 语义直接用规则名取标量字段。
+        if !elements && input.trim_start().starts_with('{') && rule.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(input.trim()) {
+                let value = match map.get(rule) {
+                    Some(Value::String(text)) => Some(text.clone()),
+                    Some(Value::Number(number)) => Some(number.to_string()),
+                    Some(Value::Bool(flag)) => Some(flag.to_string()),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    return Ok(if value.is_empty() { Vec::new() } else { vec![value] });
+                }
+            }
+        }
+        // 正则目录项保存了完整匹配和分组，$1/$2 按 Legado 语义先展开成文本。
+        if input.contains(crate::engine::REGEX_GROUP_SEPARATOR) && rule.contains('$')
+            && !rule.contains("@js:") && !rule.contains("<js>") {
+            let (base, replace) = crate::engine::split_rule_regex(rule);
+            if let Some(mut text) = expand_regex_groups(input, base) {
+                if let Some(replace) = replace { text = crate::engine::apply_replace_regex(&text, replace); }
+                return Ok(if text.is_empty() { Vec::new() } else { vec![text] });
+            }
+        }
         if let Some((prefix, rest)) = rule.split_once("<js>") {
             let (code, suffix) = rest.split_once("</js>").ok_or("书源<js>规则缺少结束标签")?;
             let value = if prefix.trim().is_empty() { Value::String(input.to_string()) }
@@ -556,8 +732,9 @@ impl<'a> SourceRules<'a> {
         }
         let expanded = self.expand_rule(input, rule)?;
         static_rule_only(&expanded)?;
+        // Legado 的脚本链和普通规则都返回原始属性；URL 只在 rules.urls 显式解析。
         Ok(if elements { RuleEngine::extract_elements(input, &expanded) }
-            else { RuleEngine::extract_list(input, &expanded, Some(self.base_url)) })
+            else { RuleEngine::extract_list(input, &expanded, None) })
     }
 
     fn script_values(&self, input: &str, code: &str, value: Value) -> Result<Vec<String>, String> {
@@ -580,7 +757,13 @@ impl<'a> SourceRules<'a> {
     pub fn initialize(&self, input: &str, rule: &str) -> Result<String, String> {
         let rule = self.prepare_put_rules(input, rule)?;
         if rule.trim().is_empty() { return Ok(input.to_string()); }
-        self.elements(input, &rule)?.into_iter().next().ok_or_else(|| "详情页init提取结果为空".into())
+        // 纯脚本 init 常只写 book/source 变量而无返回值，此时保留原页面继续解析。
+        let script = { let t = rule.trim_start(); t.starts_with("<js>") || t.starts_with("@js:") };
+        match self.elements(input, &rule)?.into_iter().next() {
+            Some(value) => Ok(value),
+            None if script => Ok(input.to_string()),
+            None => Err("详情页init提取结果为空".into()),
+        }
     }
 
     fn prepare_put_rules(&self, input: &str, rule: &str) -> Result<String, String> {
@@ -717,6 +900,94 @@ fn base64_engine(flags: i32) -> base64::engine::GeneralPurpose {
         .with_encode_padding(flags & 1 == 0).with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent))
 }
 
+// JavaImporter 脚本用 latin1 字符串当字节数组，避免引入 JS 类型桥接。
+fn latin1_to_bytes(text: &str) -> Vec<u8> { text.chars().map(|c| c as u32 as u8).collect() }
+fn bytes_to_latin1(bytes: &[u8]) -> String { bytes.iter().map(|&b| b as char).collect() }
+
+fn decrypt_cipher(algorithm: &str, key: &[u8], iv: &[u8], data: &[u8]) -> Result<String, String> {
+    use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    let name = algorithm.to_ascii_uppercase();
+    let decrypted = if name.starts_with("AES") {
+        cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).map_err(|_| "AES密钥或IV长度不正确")?
+            .decrypt_padded_vec_mut::<Pkcs7>(data).map_err(|_| "AES解密失败")?
+    } else if name.starts_with("DES") {
+        cbc::Decryptor::<des::Des>::new_from_slices(key, iv).map_err(|_| "DES密钥或IV长度不正确")?
+            .decrypt_padded_vec_mut::<Pkcs7>(data).map_err(|_| "DES解密失败")?
+    } else {
+        return Err(format!("Cipher算法尚未支持: {algorithm}"));
+    };
+    Ok(String::from_utf8_lossy(&decrypted).into_owned())
+}
+
+// hutool 的 decryptStr 把字符串入参当 Base64，与 Legado 的 createSymmetricCrypto 对齐。
+fn decrypt_cipher_base64(algorithm: &str, key: &[u8], iv: &[u8], data: &str) -> Result<String, String> {
+    let text: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64_engine(2).decode(text).map_err(|e| format!("Base64解码失败: {e}"))?;
+    decrypt_cipher(algorithm, key, iv, &bytes)
+}
+
+// hutool AsymmetricCrypto：公钥 decryptStr 兼容 PKCS#1 v1.5 与书源自用的裸 RSA 分块。
+fn rsa_public_decrypt(der: &[u8], data: &[u8]) -> Result<String, String> {
+    use rsa::pkcs1::DecodeRsaPublicKey;
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::traits::PublicKeyParts;
+    let key = rsa::RsaPublicKey::from_public_key_der(der)
+        .or_else(|_| rsa::RsaPublicKey::from_pkcs1_der(der))
+        .or_else(|original| match base64::engine::general_purpose::STANDARD.decode(der) {
+            Ok(decoded) => rsa::RsaPublicKey::from_public_key_der(&decoded)
+                .or_else(|_| rsa::RsaPublicKey::from_pkcs1_der(&decoded))
+                .map_err(|_| original),
+            Err(_) => Err(original),
+        })
+        .map_err(|e| format!("RSA公钥解析失败: {e}"))?;
+    let size = ((key.n().bits() + 7) / 8) as usize;
+    if data.is_empty() { return Err("RSA密文长度不正确".into()); }
+    // 传 Base64 密文时先解码；书源直接传 base64DecodeToByteArray 的原始字节则原样使用。
+    let decoded;
+    let data = if data.iter().all(|b| b.is_ascii()) && data.len() % 4 == 0 {
+        decoded = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| format!("Base64解码失败: {e}"))?;
+        decoded.as_slice()
+    } else { data };
+    // hutool 按密钥长度分段解密，长正文是多个 RSA 块拼接。
+    let mut output = Vec::new();
+    for chunk in data.chunks(size) {
+        let message = rsa::BigUint::from_bytes_be(chunk).modpow(key.e(), key.n());
+        let mut block = message.to_bytes_be();
+        if block.len() < size { let mut padding = vec![0u8; size - block.len()]; padding.extend(block); block = padding; }
+        if block.len() > 2 && block[0] == 0 && block[1] == 1 {
+            let start = block.iter().skip(2).position(|&b| b != 0xFF).map(|i| i + 2).ok_or("RSA解密填充无效")?;
+            if start < 10 || block[start] != 0 { return Err("RSA解密填充无效".into()); }
+            output.extend_from_slice(&block[start + 1..]);
+        } else {
+            // 乐读等书源用私钥加密、公钥解密，结果就是左零填充的正文。
+            let start = block.iter().position(|&b| b != 0).unwrap_or(block.len());
+            output.extend_from_slice(&block[start..]);
+        }
+    }
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+// 部分书源用 SHA256WithRSA 签名请求，私钥为 PKCS#8 DER。
+fn rsa_sign_sha256(der: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    use rsa::pkcs8::DecodePrivateKey;
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+    let key = rsa::RsaPrivateKey::from_pkcs8_der(der).map_err(|e| format!("RSA私钥解析失败: {e}"))?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    const PREFIX: [u8; 19] = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
+    let mut info = PREFIX.to_vec();
+    info.extend_from_slice(digest.as_ref());
+    let size = ((key.n().bits() + 7) / 8) as usize;
+    if info.len() + 11 > size { return Err("RSA密钥长度不足".into()); }
+    let mut block = vec![0u8, 1];
+    block.extend(std::iter::repeat(0xFF).take(size - info.len() - 3));
+    block.push(0);
+    block.extend(info);
+    let signature = rsa::BigUint::from_bytes_be(&block).modpow(key.d(), key.n());
+    let mut out = signature.to_bytes_be();
+    if out.len() < size { let mut padding = vec![0u8; size - out.len()]; padding.extend(out); out = padding; }
+    Ok(out)
+}
+
 fn format_time(time: &str, format: &str, offset: Option<i32>) -> Result<String, String> {
     let time = time.parse::<f64>().map_err(|_| "时间戳必须是数字")?;
     if !time.is_finite() || time.abs() > i64::MAX as f64 || format.len() > 128 { return Err("时间格式参数超出限制".into()); }
@@ -749,13 +1020,25 @@ fn format_time(time: &str, format: &str, offset: Option<i32>) -> Result<String, 
     } else { Ok(date.with_timezone(&chrono::Local).format(&pattern).to_string()) }
 }
 
+// 正则目录项按分隔符保存完整匹配和分组，$1/$2 规则在提取前替换为对应分组。
+fn expand_regex_groups(input: &str, rule: &str) -> Option<String> {
+    let groups: Vec<&str> = input.split(crate::engine::REGEX_GROUP_SEPARATOR).collect();
+    static GROUP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = GROUP.get_or_init(|| regex::Regex::new(r"\$(\d{1,2})").unwrap());
+    let mut changed = false;
+    let output = pattern.replace_all(rule, |captures: &regex::Captures| {
+        let index = captures[1].parse::<usize>().unwrap_or(usize::MAX);
+        match groups.get(index) {
+            Some(value) => { changed = true; value.to_string() }
+            None => captures[0].to_string(),
+        }
+    });
+    changed.then(|| output.into_owned())
+}
+
 fn static_rule_only(rule: &str) -> Result<(), String> {
     if rule.len() > 8192 || rule.contains("@js:") || rule.contains("<js>") || rule.contains("{{") {
         return Err("java提取接口只接受有界的静态规则".into());
-    }
-    // 单斜杠开头也可能是展开后的 URL（如 /books?bookId=1），只有 // 才是 XPath。
-    if rule.trim_start().starts_with("//") || rule.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("@xpath:")) {
-        return Err("书源需要尚未支持的XPath规则".into());
     }
     let mut depth = 0;
     for character in rule.chars() {
@@ -975,6 +1258,24 @@ mod tests {
     }
 
     #[test]
+    fn test_java_importer_aes_cbc_decrypts_like_legado() {
+        let source = BookSource { book_source_url: "https://source.test/".into(), ..Default::default() };
+        let client = NetworkClient::new().unwrap();
+        let rules = SourceRules::new(&source, &client, "https://source.test/");
+        let data = "AAECAwQFBgcICQoLDA0OD+ZBuXVIOgA01xIdA5TFvxSNIPtTvE/mbND5ONdUymoC";
+        let code = format!("@js:var j=new JavaImporter();j.importPackage();with(j){{\
+            var e=Base64.getDecoder().decode('{data}');\
+            var k=SecretKeySpec(String('242ccb8230d709e1').getBytes(),'AES');\
+            var iv=IvParameterSpec(Arrays.copyOfRange(e,0,16));\
+            var c=Cipher.getInstance('AES/CBC/PKCS5Padding');c.init(2,k,iv);\
+            String(c.doFinal(Arrays.copyOfRange(e,16,e.length)))}}");
+        assert_eq!(rules.single("", &code).unwrap().as_deref(), Some("斗罗大陆测试"));
+        assert_eq!(rules.single("", "@js:String('中').getBytes().split('').map(c=>c.charCodeAt(0)).join(',')").unwrap().as_deref(), Some("228,184,173"));
+        let code = r#"@js:java.createSymmetricCrypto("AES/CBC/PKCS5Padding","242ccb8230d709e1",String.fromCharCode(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)).decryptStr("5kG5dUg6ADTXEh0DlMW/FI0g+1O8T+Zs0Pk411TKagI=")"#;
+        assert_eq!(rules.single("", code).unwrap().as_deref(), Some("斗罗大陆测试"));
+    }
+
+    #[test]
     fn test_content_script_expands_templates_but_url_script_does_not() {
         let source = BookSource { book_source_url: "https://source.test/".into(), ..Default::default() };
         let client = NetworkClient::new().unwrap();
@@ -1031,10 +1332,20 @@ mod tests {
         assert_eq!(rules.single(json, "@js:java.getString('free')").unwrap().as_deref(), Some("false"));
         assert_eq!(rules.single(json, "@js:java.getElements('data.books')[0].name").unwrap().as_deref(), Some("三体"));
         assert_eq!(rules.single(r#"{"id":42}"#, "@js:'https://source.test/book/'+JSON.parse(src).id").unwrap().as_deref(), Some("https://source.test/book/42"));
+        assert_eq!(rules.single(r#"{"name":"第一章","url":"/1"}"#, "name").unwrap().as_deref(), Some("第一章"));
+        assert_eq!(rules.single(r#"{"name":"第一章","url":"/1"}"#, "url").unwrap().as_deref(), Some("/1"));
         assert_eq!(rules.single(r#"{"status":1,"title":"三体{{page}}##.*"}"#, "连载{{$.status}}完结").unwrap().as_deref(), Some("连载1完结"));
         assert_eq!(rules.single(r#"{"title":"三体{{page}}##.*"}"#, "{{$.title}}").unwrap().as_deref(), Some("三体{{page}}##.*"));
         assert_eq!(rules.single("", "@js:if(true){if(true){result='正常'}};result").unwrap().as_deref(), Some("正常"));
-        assert!(rules.single(html, "@XPath://li/text()").unwrap_err().contains("XPath"));
+        assert_eq!(rules.single(html, "@XPath://a/text()").unwrap().as_deref(), Some("第一章\n第二章"));
+        assert_eq!(rules.single(html, "@js:java.setContent('<div class=\"x\">新内容</div>');java.getString('class.x@text')").unwrap().as_deref(), Some("新内容"));
+        let items = rules.elements("<a href='/1'>第一章</a><a href='/2'>第二章</a>", r#":href='([^']+)'>([^<]+)"#).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(rules.single(&items[0], "$2").unwrap().as_deref(), Some("第一章"));
+        assert_eq!(rules.single(&items[0], "$2##章").unwrap().as_deref(), Some("第一"));
+        assert_eq!(rules.single(&items[0], "https://x.test$1").unwrap().as_deref(), Some("https://x.test/1"));
+        let json = r#"{"books":[{"id":42}]}"#;
+        assert_eq!(rules.single(json, "/books?bookId={$.books[0].id}").unwrap().as_deref(), Some("/books?bookId=42"));
     }
 
     #[test]
@@ -1282,5 +1593,24 @@ mod tests {
             assert!(rules.single("", "@js:'不能另起预算'").unwrap_err().contains("时间限制"));
         }).await.unwrap();
         server.abort();
+    }
+
+    #[test]
+    fn test_json_object_items_expose_fields_to_scripts() {
+        let source = BookSource { book_source_url: "https://source.test".into(), ..Default::default() };
+        let client = NetworkClient::new().unwrap();
+        let rules = SourceRules::new(&source, &client, "https://source.test");
+        let toc = r#"{"ISFREE":"0","BOOKCATA":[{"VID":"1","CHAPTERS":[{"CID":"6653776","CNAME":"第一章"},{"CID":"6653797","CNAME":"第二章"}]}]}"#;
+        let items = rules.elements(toc, "$..CHAPTERS[*]").unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(rules.single(&items[0], "$.CNAME").unwrap().as_deref(), Some("第一章"));
+        let chapters = r#"{"data":{"chapters":[{"chapterId":"123","chapterTitle":"第一章"}]}}"#;
+        let items = rules.elements(chapters, "$.data.chapters[*]").unwrap();
+        assert_eq!(rules.single(&items[0], "@js:String(result.chapterId)").unwrap().as_deref(), Some("123"));
+        // 包装成 String 对象后仍保留字符串语义，JSON.parse 照常可用。
+        assert_eq!(rules.single(&items[0], "@js:JSON.parse(result).chapterTitle + result.chapterId").unwrap().as_deref(), Some("第一章123"));
+        assert_eq!(rules.single(&items[0], "@js:typeof result.chapterId").unwrap().as_deref(), Some("string"));
+        // new String(byte[]) 兼容字符与字节混合的数组（书源 base64 尾部补 '=' 的写法）。
+        assert_eq!(rules.single("", r#"@js:new String(["A",66,61,61],"UTF_8")"#).unwrap().as_deref(), Some("AB=="));
     }
 }
