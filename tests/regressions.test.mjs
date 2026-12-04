@@ -1027,10 +1027,14 @@ test("搜索结果按书名匹配度排序，精确同名不被多源模糊命�
     export const Link = "a";
     export const useNavigate = () => () => {};
   `)}`;
-  const { aggregateBooks } = await import(await sourceModule("../src/pages/DiscoverPage.tsx", {
+  const { aggregateBooks, relevance } = await import(await sourceModule("../src/pages/DiscoverPage.tsx", {
     ...pageImports, "react-router-dom": routerURL,
   }));
   const book = (name, author, origin, bookUrl) => ({ name, author, origin, bookUrl });
+  // 站点把「没有找到…的小说」当书名返回，默认折叠为无关
+  assert.equal(relevance("没有找到包含：天灾信使的小说", "天灾信使"), 4);
+  assert.equal(relevance("天灾信使", "天灾信使"), 0);
+  assert.equal(relevance("混血天灾信使", "天灾信使"), 2);
   const sorted = aggregateBooks([], [
     book("别的书", "甲", "s1", "u1"),
     book("别的书", "甲", "s2", "u2"),

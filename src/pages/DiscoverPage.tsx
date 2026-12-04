@@ -10,11 +10,13 @@ const HOT_WORDS = ["诡秘之主", "三体", "红楼梦", "道诡异仙", "凡�
 type AggregatedBook = SearchBook & { sources?: SearchBook[] };
 
 // 书名与关键词越接近越靠前：完全同名 > 前缀 > 包含 > 作者匹配 > 其它，避免模糊命中的其它书挤掉正主。
-const relevance = (name: string, keyword: string, author = "") => {
+export const relevance = (name: string, keyword: string, author = "") => {
   const bookName = (name || "").trim().toLowerCase();
   const authorName = (author || "").trim().toLowerCase();
   const key = (keyword || "").trim().toLowerCase();
   if (!key || !bookName) return 4;
+  // 站点把「没有找到包含：xxx 的小说」当书名返回，不能因为含关键词就算相关。
+  if (/没有找到|未找到|找不到|没有相关|抱歉/.test(bookName)) return 4;
   if (bookName === key) return 0;
   if (bookName.startsWith(key)) return 1;
   if (bookName.includes(key)) return 2;

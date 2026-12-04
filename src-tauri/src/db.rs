@@ -77,6 +77,8 @@ impl SourceHealth {
         // 连续失败 5 次且最近 7 天内仍在失败才算死源，超期给一次重试机会。
         if self.fail_streak >= 5 && now - self.last_fail_at < 7 * 86_400 { return 3; }
         if self.fail_streak >= 3 { return 2; }
+        // 一次都没成功过的源不再给满额超时，避免每次搜索都白等它。
+        if self.ok_count == 0 { return 2; }
         let total = self.ok_count + self.fail_count;
         if self.ok_count > 0 && self.fail_count * 10 < total * 3 { return 0; }
         if self.fail_count >= 3 && self.ok_count * 10 <= total * 7 { return 2; }
@@ -1534,6 +1536,9 @@ mod tests {
         let health = db.get_source_health().unwrap()[url];
         assert_eq!((health.fail_count, health.fail_streak), (3, 3));
         assert_eq!(health.tier(now), 2);
+        // 一次都没成功过的源第一次失败就降到 C 档，不再给满额超时
+        db.record_source_result("https://never-ok.test", false, 0).unwrap();
+        assert_eq!(db.get_source_health().unwrap()["https://never-ok.test"].tier(now), 2);
 
         for _ in 0..2 { db.record_source_result(url, false, 0).unwrap(); }
         assert_eq!(db.get_source_health().unwrap()[url].tier(now), 3);
