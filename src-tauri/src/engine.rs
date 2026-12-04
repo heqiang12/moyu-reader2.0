@@ -574,7 +574,7 @@ pub(crate) fn apply_replace_regex(text: &str, rule: &str) -> String {
         let replacement = if parts.len() >= 3 { parts[2] } else { "" };
         // Legado 对空正则直接跳过，书源常以单独的 ## 结尾。
         if pattern.is_empty() { return text.to_string(); }
-        if let Ok(re) = Regex::new(pattern) {
+        if let Ok(re) = Regex::new(&normalize_legado_regex(pattern)) {
             if parts.len() > 3 {
                 return re.find(text).map(|found| re.replace(found.as_str(), replacement).to_string()).unwrap_or_default();
             }
@@ -582,6 +582,25 @@ pub(crate) fn apply_replace_regex(text: &str, rule: &str) -> String {
         }
     }
     text.to_string()
+}
+
+/// Java 正则把 `\<` `\>` 当字面量尖括号，Rust regex 却当词边界，需还原。
+fn normalize_legado_regex(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match chars.peek() {
+            // 保留转义反斜杠本身。
+            Some('\\') => { out.push('\\'); out.push('\\'); chars.next(); }
+            Some('<') | Some('>') => { out.push(chars.next().unwrap()); }
+            _ => out.push('\\'),
+        }
+    }
+    out
 }
 
 // Legado 的 XPath 规则子集：元素轴、属性/文本结尾、位置与常用谓词。
@@ -1004,6 +1023,11 @@ mod tests {
         assert_eq!(apply_replace_regex("abc", "##\\d+##x###"), "");
         // Legado 把空替换正则当作不替换，不能把全文清空。
         assert_eq!(apply_replace_regex("abc", "##"), "abc");
+        // Java 正则的 \< \> 是字面量尖括号，不能按 Rust regex 的词边界处理。
+        assert_eq!(
+            apply_replace_regex("<font color=\"RED\">天灾</font>", r#"##\<font color\=\"RED\"\>|\<\/font\>"#),
+            "天灾"
+        );
         assert_eq!(split_rule_regex("a[data-key='##literal']@text##replace"), ("a[data-key='##literal']@text", Some("##replace")));
         assert_eq!(split_rule_regex("{{({nested:{x:'##literal'}}).nested.x}}##replace"), ("{{({nested:{x:'##literal'}}).nested.x}}", Some("##replace")));
     }
