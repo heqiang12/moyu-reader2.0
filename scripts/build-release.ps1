@@ -1,11 +1,13 @@
-# 一键构建 Windows 安装包：校验版本 → tauri build → 同步根目录启动 exe
+﻿# 一键构建 Windows 安装包：校验版本 → tauri build → 同步根目录启动 exe
+# 用 .NET 读文件，避免 Windows PowerShell 5.1 按 ANSI 解码 UTF-8 内容。
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$packageVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
-$cargoVersion = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-$tauriVersion = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+$packageVersion = ([System.IO.File]::ReadAllText((Join-Path $root 'package.json')) | ConvertFrom-Json).version
+$cargoVersion = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $root 'src-tauri/Cargo.toml')), '(?m)^version = "(.+)"').Groups[1].Value
+$tauriVersion = ([System.IO.File]::ReadAllText((Join-Path $root 'src-tauri/tauri.conf.json')) | ConvertFrom-Json).version
 if ($packageVersion -ne $cargoVersion -or $packageVersion -ne $tauriVersion) {
     throw "版本号不一致：package.json=$packageVersion Cargo.toml=$cargoVersion tauri.conf.json=$tauriVersion"
 }
