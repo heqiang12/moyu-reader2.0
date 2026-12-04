@@ -26,6 +26,11 @@ export const health = async (): Promise<boolean> => {
   return true;
 };
 
+// 主窗口关闭事件由 Rust 拦截，前端决定退出还是留在托盘。
+export const resolveMainClose = async (action: "tray" | "quit"): Promise<void> => {
+  await safeInvoke("resolve_main_close", { action });
+};
+
 // 页面卸载可能早于原生监听注册返回，迟到的监听也必须清理。
 export const listenForPage = <T>(event: string, handler: EventCallback<T>): (() => void) => {
   let active = true;

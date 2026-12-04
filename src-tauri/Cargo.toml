@@ -1,6 +1,6 @@
 [package]
 name = "moyu-reader-v2"
-version = "0.2.1"
+version = "0.2.2"
 description = "Moyu Reader 2.0 - Ultra-lightweight Stealth Novel Reader"
 authors = ["Moyu Team"]
 edition = "2021"

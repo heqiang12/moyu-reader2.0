@@ -16,7 +16,7 @@ import {
   SHORTCUT_ACTION_LABELS,
   type ShortcutActionKey,
 } from "../lib/shortcuts";
-import { KEYS, storage } from "../lib/storage";
+import { KEYS, loadCloseAction, saveCloseAction, storage, type CloseAction } from "../lib/storage";
 import { loadStealthSettings, saveStealthSettings } from "../lib/stealth";
 import {
   loadPurifySettings,
@@ -60,6 +60,7 @@ const clearProgressCache = () => {
 export default function SettingsPage() {
   const [theme, setTheme] = useState<Theme>(() => storage.get(KEYS.theme, "light"));
   const [fontSize, setFontSize] = useState(() => storage.get(KEYS.fontSize, 18));
+  const [closeAction, setCloseAction] = useState<CloseAction>(loadCloseAction);
   const [cleared, setCleared] = useState(0);
   const [version, setVersion] = useState("");
 
@@ -303,6 +304,30 @@ export default function SettingsPage() {
                   value={fontSize}
                   onChange={(e) => setFontSize(Number(e.target.value))}
                 />
+              </div>
+              <div className="setting-row">
+                <div>
+                  <div className="setting-title">关闭主窗口时</div>
+                  <div className="setting-subtext">「最小化到托盘」会保留后台运行和全局快捷键</div>
+                </div>
+                <div className="theme-switcher">
+                  {([
+                    ["ask", "每次询问"],
+                    ["quit", "直接退出"],
+                    ["tray", "最小化到托盘"],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value}
+                      className={`btn small ${closeAction === value ? "primary" : "secondary"}`}
+                      onClick={() => {
+                        setCloseAction(value);
+                        saveCloseAction(value);
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           </section>

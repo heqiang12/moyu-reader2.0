@@ -7,6 +7,7 @@ import SettingsPage from "./pages/SettingsPage";
 import ShelfPage from "./pages/ShelfPage";
 import SourcesPage from "./pages/SourcesPage";
 import StealthPage from "./pages/StealthPage";
+import CloseGuard from "./components/CloseGuard";
 import { isTauri } from "./api/client";
 
 export default function App() {
@@ -14,6 +15,7 @@ export default function App() {
 
   return (
     <HashRouter>
+      <CloseGuard />
       {!inTauri && (
         <div style={{
           backgroundColor: "#ff4d4f",

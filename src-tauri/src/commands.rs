@@ -802,6 +802,20 @@ pub async fn start_search(keyword: String, request_id: String, app: AppHandle, s
 
 // ---- 摸鱼窗口管理 ----
 
+/// 主窗口关闭时前端的选择：留在托盘或退出整个程序。
+#[tauri::command]
+pub fn resolve_main_close(action: String, app: AppHandle) {
+    if action == "tray" {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+        return;
+    }
+    crate::window_state::capture(&app);
+    crate::window_state::persist(&app);
+    app.exit(0);
+}
+
 #[tauri::command]
 pub async fn open_stealth_window(app: AppHandle) -> Result<(), String> {
     stealth::ensure_stealth_window(&app).map_err(|e| e.to_string())?;

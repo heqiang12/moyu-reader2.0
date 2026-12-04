@@ -925,6 +925,16 @@ a {
   gap: 10px;
 }
 
+.close-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 20px;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
 .source-modal {
   max-height: calc(100dvh - 48px);
   overflow-y: auto;
@@ -1788,6 +1798,7 @@ a {
 
 .theme-switcher {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 

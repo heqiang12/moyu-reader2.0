@@ -14,7 +14,7 @@ pub mod window_state;
 
 use std::fs;
 use std::path::PathBuf;
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 use commands::AppState;
 #[cfg(not(feature = "legado-core"))]
 use crawler::Crawler;
@@ -41,11 +41,12 @@ pub fn run() {
             }
             match event {
                 WindowEvent::Resized(_) => window_state::capture(window.app_handle()),
-                WindowEvent::CloseRequested { .. } => {
-                    // 主窗关闭始终退出，不能留下只含隐藏隐蔽窗的后台进程。
+                WindowEvent::CloseRequested { api, .. } => {
+                    // 交给前端询问「退出」还是「最小化到托盘」，不直接退出。
+                    api.prevent_close();
                     window_state::capture(window.app_handle());
                     window_state::persist(window.app_handle());
-                    window.app_handle().exit(0);
+                    let _ = window.emit("main:close-requested", ());
                 }
                 _ => {}
             }
@@ -142,6 +143,7 @@ pub fn run() {
             commands::start_search,
             commands::cancel_search,
             // 摸鱼窗口
+            commands::resolve_main_close,
             commands::open_stealth_window,
             commands::hide_stealth_window,
             commands::toggle_stealth_passthrough,

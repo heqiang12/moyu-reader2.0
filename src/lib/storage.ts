@@ -14,7 +14,17 @@ export const KEYS = {
   shelfGroup: `${PREFIX}shelfGroup`,
   customGroups: `${PREFIX}customGroups`,
   searchState: `${PREFIX}searchState`,
+  closeAction: `${PREFIX}closeAction`,
 } as const;
+
+/// 关闭主窗口时：每次询问 / 最小化到托盘 / 直接退出
+export type CloseAction = "ask" | "tray" | "quit";
+
+export const loadCloseAction = (): CloseAction => storage.get<CloseAction>(KEYS.closeAction, "ask");
+
+export const saveCloseAction = (action: CloseAction): void => {
+  storage.set(KEYS.closeAction, action);
+};
 
 export type StealthPreloadData = {
   bookUrl: string;
