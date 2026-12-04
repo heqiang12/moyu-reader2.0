@@ -79,6 +79,7 @@ export default function DiscoverPage() {
   const [warning, setWarning] = useState(() => savedState.current?.warning ?? "");
   const [finished, setFinished] = useState(() => savedState.current?.finished ?? false);
   const [selectedBookForSources, setSelectedBookForSources] = useState<AggregatedBook | null>(null);
+  const [showIrrelevant, setShowIrrelevant] = useState(false);
   const closeRef = useRef<(() => void) | null>(null);
   const navigate = useNavigate();
 
@@ -118,6 +119,14 @@ export default function DiscoverPage() {
   const selectedSource = sources.find((s) => s.bookSourceUrl === selectedSourceUrl);
   const selectedKind = kindsBySource[selectedSourceUrl]?.find((k) => k.url === selectedKindUrl);
   const hasSelection = Boolean(selectedSourceUrl && selectedKindUrl);
+
+  // 书源搜不到时经常返回推荐列表，默认折叠书名不含关键词的结果，避免刷屏；不删除数据。
+  const relevantResults = useMemo(
+    () => results.filter((book) => relevance(book.name, submittedKeyword, book.author) < 4),
+    [results, submittedKeyword],
+  );
+  const visibleResults = showIrrelevant ? results : relevantResults;
+  const hiddenCount = results.length - relevantResults.length;
 
   // 当搜索结果或关键字变更时，自动同步持久化
   useEffect(() => {
@@ -164,6 +173,7 @@ export default function DiscoverPage() {
     setError("");
     setWarning("");
     setFinished(false);
+    setShowIrrelevant(false);
     clearSearchState();
   };
 
@@ -442,7 +452,7 @@ export default function DiscoverPage() {
                   <span className="search-meta-status">
                     {loading && <span className="inline-loader" aria-hidden="true" />}
                     <span>
-                      “{submittedKeyword}” 找到 {results.length} 本相关书籍
+                      “{submittedKeyword}” 找到 {relevantResults.length} 本相关书籍
                       {loading && (
                         <span className="results-searching">
                           {searchProgress
@@ -454,6 +464,16 @@ export default function DiscoverPage() {
                     </span>
                   </span>
                   <div style={{ display: "flex", gap: "8px" }}>
+                    {hiddenCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn secondary small"
+                        onClick={() => setShowIrrelevant((shown) => !shown)}
+                        title="这些书名的字面与关键词无关，多为书源搜不到时返回的推荐列表"
+                      >
+                        {showIrrelevant ? `隐藏 ${hiddenCount} 条无关结果` : `显示 ${hiddenCount} 条无关结果`}
+                      </button>
+                    )}
                     {loading && (
                       <button
                         type="button"
@@ -475,7 +495,7 @@ export default function DiscoverPage() {
                   </div>
                 </div>
                 <div className="result-list">
-                  {results.map((book) => (
+                  {visibleResults.map((book) => (
                     <div
                       key={`${book.bookUrl}::${book.origin}::${book.author}`}
                       className="result-card"

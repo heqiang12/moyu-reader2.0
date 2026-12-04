@@ -676,12 +676,22 @@ pub async fn start_search(keyword: String, request_id: String, app: AppHandle, s
     let mut sources = state.db.get_enabled_book_sources().map_err(|e| e.to_string())?;
     if sources.is_empty() { return Err("请先导入并启用书源".to_string()); }
 
-    // 优先文本小说源与有搜索地址的书源，再按权重降序、自定义排序升序检索。
+    // 连续失败 5 次的源本次跳过，避免把时间耗在已知死源上；全部被跳过时退回全量。
+    let health = state.db.get_source_health().unwrap_or_default();
+    let now = chrono::Utc::now().timestamp();
+    let tier_of = |url: &str| health.get(url).map_or(1, |h| h.tier(now));
+    let avg_of = |url: &str| health.get(url).map_or(0, |h| h.avg_ms);
+    let usable: Vec<BookSource> = sources.iter().filter(|s| tier_of(&s.book_source_url) < 3).cloned().collect();
+    if !usable.is_empty() { sources = usable; }
+
+    // 优先文本小说源与有搜索地址的书源，再按权重、健康档位、平均耗时、自定义排序检索。
     sources.sort_by(|a, b| {
         let a_novel = a.book_source_type.unwrap_or(0) == 0 && a.search_url.as_deref().is_some_and(|s| !s.trim().is_empty());
         let b_novel = b.book_source_type.unwrap_or(0) == 0 && b.search_url.as_deref().is_some_and(|s| !s.trim().is_empty());
         b_novel.cmp(&a_novel)
             .then_with(|| b.weight.unwrap_or(0).cmp(&a.weight.unwrap_or(0)))
+            .then_with(|| tier_of(&a.book_source_url).cmp(&tier_of(&b.book_source_url)))
+            .then_with(|| avg_of(&a.book_source_url).cmp(&avg_of(&b.book_source_url)))
             .then_with(|| a.custom_order.unwrap_or(i32::MAX).cmp(&b.custom_order.unwrap_or(i32::MAX)))
     });
 
@@ -695,11 +705,12 @@ pub async fn start_search(keyword: String, request_id: String, app: AppHandle, s
     }
 
     let crawler = state.crawler.clone();
+    let db = state.db.clone();
     let active_search_id = state.active_search_id.clone();
 
     tokio::spawn(async move {
-        // 匹配 12 路核心并发搜索槽位，兼顾吞吐量与内存上限；新搜索或停止可立即抢占并中止旧搜索。
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
+        // 20 路并发，配合健康度分层超时，死源不再拖尾几分钟。
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(20));
         let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let total_sources = sources.len();
         let mut tasks = Vec::with_capacity(total_sources);
@@ -719,7 +730,11 @@ pub async fn start_search(keyword: String, request_id: String, app: AppHandle, s
             let req_id = request_id.clone();
             let active_id = active_search_id.clone();
             let done_counter = completed.clone();
+            let db = db.clone();
             let mut task_cancel_rx = cancel_rx.clone();
+            // A 档给足重试时间，C 档收紧超时，尽快让出并发槽位。
+            let tier = health.get(&source.book_source_url).map_or(1, |h| h.tier(now));
+            let budget = std::time::Duration::from_secs(match tier { 0 => 20, 2 => 8, _ => 15 });
 
             tasks.push(tokio::spawn(async move {
                 if *task_cancel_rx.borrow() {
@@ -735,10 +750,18 @@ pub async fn start_search(keyword: String, request_id: String, app: AppHandle, s
                 if *task_cancel_rx.borrow() || *active_id.lock().unwrap() != req_id {
                     return Ok(());
                 }
-                let search_res = c.search_single_source_cancellable(&source, &kw, &mut task_cancel_rx).await;
+                let started = std::time::Instant::now();
+                let search_res = match tokio::time::timeout(
+                    budget,
+                    c.search_single_source_cancellable(&source, &kw, &mut task_cancel_rx),
+                ).await {
+                    Ok(res) => res,
+                    Err(_) => Err(format!("搜索超时（{}秒）", budget.as_secs())),
+                };
                 if *task_cancel_rx.borrow() || *active_id.lock().unwrap() != req_id {
                     return Ok(());
                 }
+                let _ = db.record_source_result(&source.book_source_url, search_res.is_ok(), started.elapsed().as_millis() as i64);
                 let done = done_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let _ = app_h.emit("search:progress", SearchProgress {
                     request_id: req_id.clone(),

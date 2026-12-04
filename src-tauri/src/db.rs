@@ -60,6 +60,30 @@ pub struct Database {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// 单个书源的搜索健康度，只由搜索结果更新。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SourceHealth {
+    pub ok_count: i64,
+    pub fail_count: i64,
+    pub fail_streak: i64,
+    pub avg_ms: i64,
+    pub last_fail_at: i64,
+}
+
+impl SourceHealth {
+    /// 0=A 健康，1=B 新源/数据不足，2=C 较差，3=D 连续失败本次跳过。
+    pub fn tier(&self, now: i64) -> u8 {
+        if self.ok_count + self.fail_count == 0 { return 1; }
+        // 连续失败 5 次且最近 7 天内仍在失败才算死源，超期给一次重试机会。
+        if self.fail_streak >= 5 && now - self.last_fail_at < 7 * 86_400 { return 3; }
+        if self.fail_streak >= 3 { return 2; }
+        let total = self.ok_count + self.fail_count;
+        if self.ok_count > 0 && self.fail_count * 10 < total * 3 { return 0; }
+        if self.fail_count >= 3 && self.ok_count * 10 <= total * 7 { return 2; }
+        1
+    }
+}
+
 impl Database {
     pub fn new(path: PathBuf) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -156,6 +180,15 @@ impl Database {
                 book_source_url TEXT PRIMARY KEY,
                 reason TEXT NOT NULL,
                 expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS source_health (
+                book_source_url TEXT PRIMARY KEY,
+                ok_count INTEGER NOT NULL DEFAULT 0,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                fail_streak INTEGER NOT NULL DEFAULT 0,
+                avg_ms INTEGER NOT NULL DEFAULT 0,
+                last_ok_at INTEGER NOT NULL DEFAULT 0,
+                last_fail_at INTEGER NOT NULL DEFAULT 0
             );
             ",
         )?;
@@ -702,6 +735,7 @@ impl Database {
         tx.execute("DELETE FROM book_sources WHERE book_source_url = ?1", params![url])?;
         tx.execute("DELETE FROM rule_context WHERE source_url = ?1", params![url])?;
         tx.execute("DELETE FROM script_host_cache WHERE source_url = ?1", params![url])?;
+        tx.execute("DELETE FROM source_health WHERE book_source_url = ?1", params![url])?;
         tx.commit()?;
         Ok(())
     }
@@ -712,6 +746,7 @@ impl Database {
         tx.execute("DELETE FROM book_sources", [])?;
         tx.execute("DELETE FROM rule_context", [])?;
         tx.execute("DELETE FROM script_host_cache WHERE source_url != ''", [])?;
+        tx.execute("DELETE FROM source_health", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -806,6 +841,54 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let removed = conn.execute("DELETE FROM failed_source_blacklist", [])?;
         Ok(removed)
+    }
+
+    pub fn get_source_health(&self) -> Result<std::collections::HashMap<String, SourceHealth>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT book_source_url, ok_count, fail_count, fail_streak, avg_ms, last_fail_at FROM source_health",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, SourceHealth {
+                ok_count: r.get(1)?,
+                fail_count: r.get(2)?,
+                fail_streak: r.get(3)?,
+                avg_ms: r.get(4)?,
+                last_fail_at: r.get(5)?,
+            }))
+        })?;
+        let mut health = std::collections::HashMap::new();
+        for row in rows { let (url, value) = row?; health.insert(url, value); }
+        Ok(health)
+    }
+
+    /// 记录一次搜索成败，耗时按 7:3 平滑更新，避免单次抖动影响排序。
+    pub fn record_source_result(&self, source_url: &str, ok: bool, elapsed_ms: i64) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        if ok {
+            conn.execute(
+                "INSERT INTO source_health (book_source_url, ok_count, avg_ms, last_ok_at)
+                 VALUES (?1, 1, ?2, ?3)
+                 ON CONFLICT(book_source_url) DO UPDATE SET
+                   ok_count = ok_count + 1,
+                   fail_streak = 0,
+                   avg_ms = CASE WHEN avg_ms = 0 THEN ?2 ELSE (avg_ms * 7 + ?2 * 3) / 10 END,
+                   last_ok_at = ?3",
+                params![source_url, elapsed_ms.max(0), now],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO source_health (book_source_url, fail_count, fail_streak, last_fail_at)
+                 VALUES (?1, 1, 1, ?2)
+                 ON CONFLICT(book_source_url) DO UPDATE SET
+                   fail_count = fail_count + 1,
+                   fail_streak = fail_streak + 1,
+                   last_fail_at = ?2",
+                params![source_url, now],
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn save_rule_context(&self, source_url: &str, book_url: &str, chapter_url: &str, context: &RuleContext) -> Result<()> {
@@ -1437,6 +1520,33 @@ mod tests {
         db.mark_source_blacklisted("https://bad2.test", "规则失效", 86400).unwrap();
         assert_eq!(db.clear_source_blacklist().unwrap(), 1);
         assert_eq!(db.get_blacklist_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_source_health_tiers_and_recording() {
+        let db = Database::new_in_memory().unwrap();
+        let url = "https://health.test";
+        let now = chrono::Utc::now().timestamp();
+        // 没记录过算新源，给一次机会
+        assert_eq!(db.get_source_health().unwrap().get(url).map_or(1, |h| h.tier(now)), 1);
+
+        for _ in 0..3 { db.record_source_result(url, false, 0).unwrap(); }
+        let health = db.get_source_health().unwrap()[url];
+        assert_eq!((health.fail_count, health.fail_streak), (3, 3));
+        assert_eq!(health.tier(now), 2);
+
+        for _ in 0..2 { db.record_source_result(url, false, 0).unwrap(); }
+        assert_eq!(db.get_source_health().unwrap()[url].tier(now), 3);
+        // 超过 7 天没再失败，降回 C 档给一次重试
+        assert_eq!(db.get_source_health().unwrap()[url].tier(now + 8 * 86_400), 2);
+
+        db.record_source_result(url, true, 1200).unwrap();
+        let health = db.get_source_health().unwrap()[url];
+        assert_eq!((health.ok_count, health.fail_streak, health.avg_ms), (1, 0, 1200));
+        assert_eq!(health.tier(now), 2);
+
+        db.record_source_result(url, true, 800).unwrap();
+        assert_eq!(db.get_source_health().unwrap()[url].avg_ms, 1080);
     }
 
     #[test]
